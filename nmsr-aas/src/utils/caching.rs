@@ -1,5 +1,7 @@
 use std::{
     borrow::Cow,
+    collections::HashSet,
+    ffi::OsString,
     marker::PhantomData,
     path::{Path, PathBuf},
     time::{Duration, SystemTime},
@@ -199,7 +201,7 @@ where
             return Ok(None);
         };
 
-        let Some((marker, freshness)) = unless_vanished(self.inspect_entry(entry, &path).await)?
+        let Some((marker, freshness, _)) = unless_vanished(self.inspect_entry(entry, &path).await)?
         else {
             trace!("Haven't found marker or entry is past retention for key {entry:?}");
             return Ok(None);
@@ -222,7 +224,11 @@ where
 
     /// Reads the entry's marker and classifies its freshness, deleting it once past retention.
     #[instrument(name = "check_entry", skip(self, path))]
-    async fn inspect_entry(&self, entry: &Key, path: &Path) -> Result<Option<(Marker, Freshness)>> {
+    async fn inspect_entry(
+        &self,
+        entry: &Key,
+        path: &Path,
+    ) -> Result<Option<(Marker, Freshness, SystemTime)>> {
         if !path.exists() {
             trace!("Cache entry path doesn't exist.");
             return Ok(None);
@@ -262,7 +268,7 @@ where
             Self::invalidate_self(entry, path).await?;
         }
 
-        Ok(freshness.map(|freshness| (marker, freshness)))
+        Ok(freshness.map(|freshness| (marker, freshness, written_at)))
     }
 
     pub async fn remove_cache_entry(&self, entry: &Key) -> Result<()> {
@@ -319,7 +325,7 @@ where
                     return Ok(Some(path.clone()));
                 }
 
-                if let Some((_, Freshness::Fresh)) = self.inspect_entry(entry, path).await? {
+                if let Some((_, Freshness::Fresh, _)) = self.inspect_entry(entry, path).await? {
                     return Ok(Some(path.clone()));
                 }
 
@@ -339,7 +345,12 @@ where
         Ok(path)
     }
 
-    pub async fn perform_cache_cleanup(&self) -> Result<()> {
+    pub async fn perform_cache_cleanup(
+        &self,
+        limit: usize,
+        protected: &HashSet<OsString>,
+    ) -> Result<()> {
+        let mut candidates = Vec::new();
         let entries = fs::read_dir(&self.base_path).await.explain(format!(
             "Unable to read cache directory {}",
             &self.base_path.display()
@@ -360,7 +371,30 @@ where
                     .inspect_entry(&key, &path)
                     .instrument(Span::none())
                     .await;
-                unless_vanished(inspected)?;
+                if let Some((_, _, written)) = unless_vanished(inspected)? {
+                    if self.handler.fresh_for(&key, &self.config) != Duration::MAX
+                        && !protected.contains(&file.file_name())
+                    {
+                        candidates.push((written, path.clone()));
+                    }
+                }
+            }
+        }
+
+        let excess = candidates.len().saturating_sub(limit);
+        if excess > 0 {
+            candidates.sort_unstable();
+            for (written, path) in candidates.into_iter().take(excess) {
+                if let Some(key) = self.handler.read_key_from_path(&self.config, &path).await? {
+                    let marker = self.marker_path(&key, &path).await?;
+                    if marker
+                        .metadata()
+                        .and_then(|meta| meta.modified())
+                        .is_ok_and(|time| time == written)
+                    {
+                        Self::invalidate_self(&key, &path).await?;
+                    }
+                }
             }
         }
 

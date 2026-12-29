@@ -35,6 +35,7 @@ twelf = { workspace = true, default-features = false, features = [
 # Serde - Serialization and Deserialization framework
 serde = { workspace = true }
 serde_json = { workspace = true }
+postcard = { version = "1.1", default-features = false, features = ["alloc"] }
 
 base64 = { workspace = true }
 
@@ -57,6 +58,8 @@ tokio = { workspace = true, features = [
     "fs",
     "sync",
     "signal",
+    "process",
+    "io-util",
     "rt-multi-thread",
 ] }
 

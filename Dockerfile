@@ -1,33 +1,30 @@
 FROM rust:slim-bookworm AS builder
+RUN apt-get update && apt-get install -y --no-install-recommends git libssl-dev pkg-config
+WORKDIR /src
+COPY . .
+ARG NMSR_REVISION=unknown
+ENV CARGO_NET_GIT_FETCH_WITH_CLI=true CARGO_PROFILE_RELEASE_DEBUG=0 CARGO_PROFILE_RELEASE_LTO=thin
+RUN --mount=type=cache,id=nmsr-registry,target=/usr/local/cargo/registry \
+    --mount=type=cache,id=nmsr-git,target=/usr/local/cargo/git \
+    --mount=type=cache,id=nmsr-target,target=/src/target \
+    cargo build --locked --release -p nmsr-aas --features ears && \
+    install -s target/release/nmsr-aas /nmsr-aas
 
-WORKDIR /tmp/
+FROM debian:bookworm-slim AS runtime
+RUN apt-get update && apt-get install -y --no-install-recommends mesa-vulkan-drivers libvulkan1 llvm-15-dev lld-15 g++ libssl3 ca-certificates
+WORKDIR /build
+COPY docker/runtime.sh .
+COPY --from=builder /nmsr-aas /nmsr-aas
+RUN sh runtime.sh
 
-RUN apt-get update -y && apt-get --no-install-recommends install git libssl-dev pkg-config -y
-RUN git clone https://github.com/NickAcPT/nmsr-rs/
-
-WORKDIR /tmp/nmsr-rs/
-
-RUN git checkout main
-
-RUN RUSTFLAGS="-Ctarget-cpu=native" cargo build --release --bin nmsr-aas --features ears --package nmsr-aas
-
-FROM rust:slim-bookworm
-
-RUN apt-get update -y && apt-get --no-install-recommends install mesa-vulkan-drivers -y
-
-WORKDIR /nmsr/
-
-COPY --from=builder /tmp/nmsr-rs/target/release/nmsr-aas /nmsr/nmsr-aas
-COPY ./config.toml /nmsr/config.toml
-
-ENV NMSR_USE_SMAA=1
-ENV NMSR_SAMPLE_COUNT=1
-ENV WGPU_BACKEND=vulkan
-ENV RUST_BACKTRACE=1
-
-RUN chmod +x /nmsr/nmsr-aas
-
+FROM scratch
+COPY --from=runtime /runtime/ /
+WORKDIR /nmsr
+COPY --from=builder /nmsr-aas ./nmsr-aas
+COPY LICENSE-APACHE LICENSE-MIT config.tom[l] ./
+ENV NMSR_USE_SMAA=1 NMSR_SAMPLE_COUNT=1 WGPU_BACKEND=vulkan \
+    LP_NUM_THREADS=8 TOKIO_WORKER_THREADS=4 MALLOC_ARENA_MAX=4 \
+    MESA_SHADER_CACHE_DIR=/nmsr/cache/mesa MESA_SHADER_CACHE_MAX_SIZE=8M \
+    SSL_CERT_FILE=/etc/ssl/certs/ca-certificates.crt
 EXPOSE 8080
-
-# Set the entrypoint script
-CMD /nmsr/nmsr-aas -c config.toml
+CMD ["/nmsr/nmsr-aas"]

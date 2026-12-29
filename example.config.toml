@@ -16,6 +16,8 @@ port = 8080
 
 # Caching configuration.
 [caching]
+max_entries_per_cache = 8192
+
 # The interval of time to run the cleanup task.
 # This task will remove any files in the cache that are older than the image cache expiry.
 # This task will run on startup, and then every time the interval has passed.

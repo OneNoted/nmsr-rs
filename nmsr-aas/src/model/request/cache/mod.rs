@@ -1,4 +1,4 @@
-use std::{path::PathBuf, sync::Arc, time::Duration};
+use std::{collections::HashSet, ffi::OsString, path::PathBuf, sync::Arc, time::Duration};
 
 use super::entry::RenderRequestEntry;
 use crate::{
@@ -61,6 +61,7 @@ impl TryFrom<CacheBias> for String {
 }
 
 pub struct ModelCache {
+    limit: usize,
     mojang_textures: Arc<
         CacheSystem<str, MojangTexture, ModelCacheConfiguration, (), MojangTextureCacheHandler>,
     >,
@@ -76,6 +77,7 @@ pub struct ModelCache {
 
 impl ModelCache {
     pub async fn new(cache_path: PathBuf, cache_config: ModelCacheConfiguration) -> Result<Self> {
+        let limit = cache_config.max_entries_per_cache;
         let mojang = CacheSystem::new(
             cache_path.join("textures"),
             cache_config.clone(),
@@ -102,6 +104,7 @@ impl ModelCache {
         .await?;
 
         Ok(Self {
+            limit,
             mojang_textures: mojang.clone(),
             resolved_names: names,
             resolved_textures: resolved,
@@ -166,19 +169,28 @@ impl ModelCache {
     }
 
     pub(crate) async fn do_cache_clean_up(&self) -> Result<()> {
-        self.resolved_textures.perform_cache_cleanup().await?;
-        self.renew_linked_textures().await?;
-        self.mojang_textures.perform_cache_cleanup().await?;
+        let none = HashSet::new();
+        self.resolved_names
+            .perform_cache_cleanup(self.limit, &none)
+            .await?;
+        self.resolved_textures
+            .perform_cache_cleanup(self.limit, &none)
+            .await?;
+        let linked = self.renew_linked_textures().await?;
+        self.mojang_textures
+            .perform_cache_cleanup(self.limit, &linked)
+            .await?;
 
         Ok(())
     }
 
     /// Resolved entries link to their textures, and may outlive the texture lifetime (cache biases, default
     /// skins). Renewing every linked texture before cleanup keeps it while any entry still uses it.
-    async fn renew_linked_textures(&self) -> Result<()> {
+    async fn renew_linked_textures(&self) -> Result<HashSet<OsString>> {
         let resolved = self.resolved_textures.base_path().to_owned();
 
-        tokio::task::spawn_blocking(move || -> std::io::Result<()> {
+        tokio::task::spawn_blocking(move || -> std::io::Result<_> {
+            let mut hashes = HashSet::new();
             for entry in std::fs::read_dir(&resolved)? {
                 let entry = entry?.path();
                 if !entry.is_dir() {
@@ -194,12 +206,17 @@ impl ModelCache {
                         .is_some_and(|metadata| metadata.is_symlink());
 
                     if linked {
-                        unless_vanished(renew(&file))?;
+                        if let Some(target) = unless_vanished(std::fs::read_link(&file))? {
+                            if let Some(hash) = target.file_name() {
+                                hashes.insert(hash.to_owned());
+                            }
+                            unless_vanished(renew(&file))?;
+                        }
                     }
                 }
             }
 
-            Ok(())
+            Ok(hashes)
         })
         .await
         .map_err(std::io::Error::other)
@@ -237,6 +254,65 @@ mod tests {
             .unwrap()
             .set_modified(SystemTime::now() - age)
             .unwrap();
+    }
+
+    #[tokio::test]
+    async fn cleanup_bounds_names_and_players_without_orphaning_kept_skins() {
+        let dir = std::env::temp_dir().join(format!("nmsr-cache-test-{}", Uuid::new_v4()));
+        let config = ModelCacheConfiguration {
+            max_entries_per_cache: 1,
+            ..Default::default()
+        };
+        let cache = ModelCache::new(dir.clone(), config).await.unwrap();
+        for (name, hash) in [("older", IDLE), ("newer", ACTIVE)] {
+            let id = Uuid::new_v4();
+            let player = RenderRequestEntry::MojangPlayerUuid(id);
+            cache.cache_resolved_name(name, id).await.unwrap();
+            cache
+                .cache_resolved_texture(
+                    &player,
+                    &ResolvedRenderEntryTextures::new(
+                        BTreeMap::from([(ResolvedRenderEntryTextureType::Skin, texture(hash))]),
+                        None,
+                    ),
+                )
+                .await
+                .unwrap();
+            if name == "older" {
+                backdate(
+                    &dir.join("resolved").join(id.to_string()).join("marker"),
+                    DAY,
+                );
+                backdate(
+                    &cache
+                        .resolved_names
+                        .get_cache_entry_path(name)
+                        .await
+                        .unwrap()
+                        .unwrap(),
+                    DAY,
+                );
+            }
+        }
+        cache.do_cache_clean_up().await.unwrap();
+        assert!(cache
+            .get_cached_resolved_name("older")
+            .await
+            .unwrap()
+            .is_none());
+        let id = cache
+            .get_cached_resolved_name("newer")
+            .await
+            .unwrap()
+            .unwrap()
+            .value;
+        assert_eq!(std::fs::read_dir(dir.join("resolved")).unwrap().count(), 1);
+        assert!(cache
+            .get_cached_resolved_texture(&RenderRequestEntry::MojangPlayerUuid(id))
+            .await
+            .unwrap()
+            .is_some());
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[tokio::test]

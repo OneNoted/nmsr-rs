@@ -1,0 +1,57 @@
+# Small renderer measurements
+
+## Client requests
+
+The counts below refer to calls in application code. Loops, shared components, and browser and edge caching affect the traffic split. No access logs or player data were used.
+
+| Source | Face | Other requests |
+| --- | ---: | --- |
+| [Website](https://github.com/SequoiaWynncraft/sequoia-web/tree/596c16885a57f13e06533273288f479dc379bf1f/frontend/src) | 13 | One headiso at 128, one frontbust at 120, two fullbodyiso at 260 |
+| [Map](https://github.com/OneNoted/sequoia-map/tree/359ad39b8e9ed614f799562f6c0cafd5860ede28/client/src) | 6 | None |
+| [Mod](https://github.com/SequoiaWynncraft/Sequoia-mod/blob/ddfbf70dbe0b4f2307c72ac55eeff26888d7b2ac/src/main/java/com/seqwawa/seq/map/MapPlayerHeadRenderer.java) | 1 | None |
+
+A face uses an orthographic camera with an eight-unit head inside a nine-unit frame. The hat fills the outer frame. SMAA also blends edges inside the image. For synthetic skin 01 without a hat, a centered nearest-neighbor 56-pixel crop on a transparent 64-pixel canvas differed from the baseline at 341 of 4,096 pixels. The service keeps the original pipeline on a miss, including for faces.
+
+## Operation
+
+The HTTP process resolves player and texture data first. Matching GET and HEAD renders can share a PNG across player names or UUIDs when the textures, effective model, features and settings agree. Concurrent identical requests share a render. This FIFO cache holds at most 2,048 PNGs and 4 MiB of PNG data. A single worker handles misses over pipes and exits after 5 to 10 seconds of inactivity. A cold miss pays for starting Mesa and its shaders. The worker reads the same configuration as the service. Restart the service to apply changes.
+
+The original service emitted a strong ETag over PNG bytes, a public max-age based on resolution lifetime (15 hours by default, 15 minutes in the sample), and shorter or no caching for fallbacks. It always returned the image for a matching validator. The new service supports conditional GET and HEAD with HTTP 304. Fresh finite responses allow up to 60 seconds of stale-while-revalidate, capped at the configured max-age. Custom requests, permanent entries, stale results and fallbacks keep their prior policies. The edge must include the query string in its cache key and forward validators. It still needs to revalidate mutable player URLs.
+
+Disk cleanup runs at startup and at the configured interval. It removes expired names as well as resolutions and textures. The oldest remaining entries over `caching.max_entries_per_cache` (8,192 by default) are removed in each category. Pinned entries and textures still linked from retained resolutions are exempt. The limit is a cleanup target in entries, so space can grow between sweeps. Retaining last-known-good data allows the existing upstream outage fallback.
+
+The Docker build uses the local checkout. Pass `--build-arg NMSR_REVISION="$(git rev-parse --short=12 HEAD)"` to include a revision in logs and version headers. The runtime keeps Debian Bookworm's lavapipe driver, links the LLVM 15 symbols it imports from Debian's static archives and checks runtime dependencies with `ldd -r`. Test again when changing the driver, LLVM ABI or target architecture. The original licenses and an archive of package notices are included.
+
+## Results on Hephaestus
+
+Both executables were built in release mode with ThinLTO for Debian Bookworm on x86-64. The baseline used the distribution's Mesa driver and full LLVM 15 library. The candidate used the final scratch image. Timings are from a single paired run on a shared host.
+
+| Measurement | 0142e32 | Small renderer |
+| --- | ---: | ---: |
+| Private memory before first request, MiB | 86.4 | 16.0 |
+| Peak private memory during the first burst, MiB | 179.5 | 71.9 |
+| Peak RSS during the first burst, MiB | 179.5 | 88.8 |
+| Private memory after idle, MiB | 195.7 | 19.6 |
+| First burst p50 / p99, ms | 53.75 / 1,374.36 | 74.05 / 750.49 |
+| Repeat burst p50 / p99, ms | 52.87 / 77.82 | 2.85 / 17.44 |
+
+The worker serializes uncached renders to limit live graphics resources. The median for a burst of distinct uncached pictures rose by 20.3 ms. Repeat requests can skip the worker. All 220 comparison PNGs were byte-identical across the two builds.
+
+The production image size supplied for comparison was 1.86 GB. Docker reported 99,390,712 bytes of disk usage for the candidate, including 28.3 MB of compressed content. Its unpacked layers total about 71 MB.
+
+## Reproduction
+
+Use Linux with Vulkan software rendering, Python 3 and Pillow 10.1 or later. Give each run a fresh directory. It contains only generated inputs, outputs, logs and measurements. The harness binds to loopback, disables armor downloads, points upstream services at an unused local port and seeds 200 distinct synthetic UUIDs and skin files. Both builds use the Ears feature, sample count 1 and SMAA. No player lookups, network latency or edge hits enter the timings.
+
+Run the baseline binary from commit `0142e32e42684979b33104a6a5cd10b8788cc87a` with the same Mesa version. For a containerized baseline, put the Linux executable named `nmsr-aas` in the baseline output directory before running against a Bookworm image with libssl3, libvulkan1 and mesa-vulkan-drivers. The harness also accepts a local executable path in place of a Docker reference.
+
+```sh
+docker build -t nmsr:small .
+python benchmarks/render.py docker:baseline "$scratch/before"
+python benchmarks/render.py docker:nmsr:small "$scratch/after" --check
+python benchmarks/compare.py "$scratch/before" "$scratch/after" "$scratch/sheets"
+```
+
+Eight HTTP clients issue 200 GETs, then repeat them. Every eight players request five 64-pixel faces and one each of headiso, frontbust and fullbodyiso at the website widths. Timings include queuing, worker startup, PNG encoding and localhost transfer. The 99th percentile uses the 198th sorted time. The memory sampler sums private clean and dirty pages and reports RSS separately for the server and worker together, in MiB. It samples roughly every 10 ms during bursts. Rest is measured 12 seconds after rendering the comparison set. The mixed load is synthetic and deliberately exercises all four routes.
+
+The [comparison sheets](sheets/) pair the first 20 skins at five face widths and six other views. The pixel check compares the original RGBA buffers at native size, including alpha. Small images are enlarged by integer factors only for viewing.

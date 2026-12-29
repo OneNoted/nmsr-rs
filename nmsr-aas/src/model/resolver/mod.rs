@@ -47,14 +47,14 @@ pub struct RenderRequestResolver {
 
 /// Serializes work per key, so identical concurrent requests share one upstream fetch
 /// and never observe each other's cache rewrite.
-struct KeyedLocks<K>(std::sync::Mutex<HashMap<K, Weak<tokio::sync::Mutex<()>>>>);
+pub(crate) struct KeyedLocks<K>(std::sync::Mutex<HashMap<K, Weak<tokio::sync::Mutex<()>>>>);
 
 impl<K: Eq + Hash + Clone> KeyedLocks<K> {
-    fn new() -> Self {
+    pub(crate) fn new() -> Self {
         Self(std::sync::Mutex::new(HashMap::new()))
     }
 
-    async fn lock(&self, key: &K) -> tokio::sync::OwnedMutexGuard<()> {
+    pub(crate) async fn lock(&self, key: &K) -> tokio::sync::OwnedMutexGuard<()> {
         let lock = {
             let mut locks = self.0.lock().unwrap_or_else(PoisonError::into_inner);
             locks.retain(|_, lock| lock.strong_count() > 0);
@@ -70,7 +70,9 @@ impl<K: Eq + Hash + Clone> KeyedLocks<K> {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+#[derive(
+    serde::Serialize, serde::Deserialize, Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord,
+)]
 pub enum ResolvedRenderEntryTextureType {
     Cape,
     Skin,
@@ -90,7 +92,9 @@ impl From<ResolvedRenderEntryTextureType> for &'static str {
 }
 
 #[allow(dead_code)]
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+#[derive(
+    serde::Serialize, serde::Deserialize, Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord,
+)]
 pub enum ResolvedRenderEntryEarsTextureType {
     Cape,
     Wings,
@@ -794,7 +798,7 @@ fn stale_if_error<T>(fetched: Result<T>, stale: Option<Cached<T>>) -> Result<Cac
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(serde::Serialize, serde::Deserialize, Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FallbackReason {
     /// Mojang answered that the player does not exist.
     PlayerNotFound,
@@ -812,7 +816,7 @@ impl From<FailureKind> for FallbackReason {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(serde::Serialize, serde::Deserialize, Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TextureSource {
     /// Resolved from Mojang within its cache lifetime.
     Current,
@@ -822,7 +826,7 @@ pub enum TextureSource {
     Fallback(FallbackReason),
 }
 
-#[derive(Debug, Clone)]
+#[derive(serde::Serialize, serde::Deserialize, Debug, Clone)]
 pub struct ResolvedRenderRequest {
     pub model: RenderRequestEntryModel,
     #[debug(skip)]

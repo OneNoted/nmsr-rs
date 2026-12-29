@@ -25,6 +25,8 @@ pub struct NmsrConfiguration {
 #[derive(Serialize, Deserialize, Clone, Debug)]
 #[serde(default)]
 pub struct ModelCacheConfiguration {
+    pub max_entries_per_cache: usize,
+
     /// The interval of time to run the cleanup task.
     /// This task will remove any files in the cache that are older than the image cache expiry.
     /// This task will run on startup, and then every time the interval has passed.
@@ -68,6 +70,7 @@ pub struct ModelCacheConfiguration {
 impl Default for ModelCacheConfiguration {
     fn default() -> Self {
         Self {
+            max_entries_per_cache: 8192,
             cleanup_interval: Duration::from_secs(60 * 60),
             username_cache_duration: Duration::from_secs(60 * 60),
             resolve_cache_duration: Duration::from_secs(60 * 60 * 15),

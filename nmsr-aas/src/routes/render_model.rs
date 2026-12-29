@@ -22,9 +22,9 @@ use crate::{
     utils::png::create_png_from_bytes,
 };
 
-pub(crate) async fn internal_render_model<'a>(
+pub(crate) async fn internal_render_model(
     request: &mut RenderRequest,
-    state: &NMSRState<'a>,
+    renderer: &super::worker::Renderer,
     resolved: &ResolvedRenderRequest,
 ) -> Result<Vec<u8>> {
     #[cfg(feature = "renderdoc")]
@@ -32,7 +32,7 @@ pub(crate) async fn internal_render_model<'a>(
         .features
         .contains(RenderRequestFeatures::SkipRenderDocFrameCapture)
     {
-        Some(state.render_doc.lock().await)
+        Some(renderer.render_doc.lock().await)
     } else {
         None
     };
@@ -44,7 +44,7 @@ pub(crate) async fn internal_render_model<'a>(
         }
     }
 
-    let scene_context = state.create_scene_context().await?;
+    let scene_context = renderer.pools.create_scene_context().await?;
 
     let mode = request.mode;
     #[allow(unused_mut)] // We use mut when we have ears feature enabled
@@ -79,7 +79,7 @@ pub(crate) async fn internal_render_model<'a>(
     }
 
     let mut scene = Scene::new(
-        &state.graphics_context,
+        &renderer.context,
         scene_context,
         camera,
         lighting,
@@ -88,13 +88,11 @@ pub(crate) async fn internal_render_model<'a>(
         &parts,
     );
 
-    load_textures(resolved, state, request, &mut part_context, &mut scene).await?;
+    load_textures(resolved, renderer, request, &mut part_context, &mut scene).await?;
 
-    scene.render(&state.graphics_context)?;
+    scene.render(&renderer.context)?;
 
-    let render = scene
-        .copy_output_texture(&state.graphics_context, true)
-        .await?;
+    let render = scene.copy_output_texture(&renderer.context, true).await?;
     let render_bytes = create_png_from_bytes((size.width, size.height), &render)?;
 
     #[cfg(feature = "renderdoc")]
@@ -169,12 +167,12 @@ fn cleanup_invalid_ears_data(
 }
 
 #[instrument(skip_all)]
-async fn load_textures<'a>(
+async fn load_textures(
     resolved: &ResolvedRenderRequest,
-    state: &NMSRState<'a>,
+    renderer: &super::worker::Renderer,
     request: &RenderRequest,
     part_provider: &mut PlayerPartProviderContext<VanillaMinecraftArmorMaterialData>,
-    scene: &mut Scene<Object<SceneContextPoolManager<'a>>>,
+    scene: &mut Scene<Object<SceneContextPoolManager<'static>>>,
 ) -> Result<()> {
     for (&texture_type, texture_bytes) in &resolved.textures {
         let expected_size = PlayerPartTextureType::from(texture_type).get_texture_size();
@@ -195,24 +193,24 @@ async fn load_textures<'a>(
             )?;
         }
 
-        scene.set_texture(&state.graphics_context, texture_type.into(), &image_buffer);
+        scene.set_texture(&renderer.context, texture_type.into(), &image_buffer);
     }
 
     if let (Some(armor_manager), Some(armor_slots)) =
-        (&state.armor_manager, part_provider.armor_slots.as_ref())
+        (&renderer.armor_manager, part_provider.armor_slots.as_ref())
     {
         let (main_layer, second_armor_layer) =
             armor_manager.create_armor_texture(armor_slots).await?;
 
         scene.set_texture(
-            &state.graphics_context,
+            &renderer.context,
             VanillaMinecraftArmorMaterialData::ARMOR_TEXTURE_ONE,
             &main_layer,
         );
 
         if let Some(second_armor_layer) = second_armor_layer {
             scene.set_texture(
-                &state.graphics_context,
+                &renderer.context,
                 VanillaMinecraftArmorMaterialData::ARMOR_TEXTURE_TWO,
                 &second_armor_layer,
             );

@@ -56,7 +56,7 @@ impl ModelProjectImageIO for NMSRaaSImageIO {
 
 #[instrument(skip(state, resolved))]
 pub(crate) async fn internal_bbmodel_export(
-    state: &State<NMSRState<'static>>,
+    state: &State<NMSRState>,
     mut request: RenderRequest,
     resolved: ResolvedRenderRequest,
 ) -> Result<Response> {

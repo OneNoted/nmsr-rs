@@ -4,6 +4,7 @@ pub mod query;
 mod render;
 mod render_model;
 mod render_skin;
+pub(crate) mod worker;
 use crate::{
     config::{FeaturesConfiguration, ModelCacheConfiguration, NmsrConfiguration},
     error::Result,
@@ -15,28 +16,18 @@ use crate::{
             RenderRequest, RenderRequestFeatures, RenderRequestMode,
         },
         resolver::{
-            default_skins::DefaultSkin, mojang::client::MojangClient, RenderRequestResolver,
-            ResolvedRenderRequest,
+            default_skins::DefaultSkin, mojang::client::MojangClient, KeyedLocks,
+            RenderRequestResolver, ResolvedRenderRequest,
         },
     },
 };
-use deadpool::managed::Object;
 use enumset::EnumSet;
 use image::RgbaImage;
 use nmsr_rendering::high_level::camera::Camera;
-use nmsr_rendering::high_level::pipeline::{
-    pools::SceneContextPoolManager, Backends, Features, GraphicsContext, GraphicsContextDescriptor,
-    GraphicsContextPools,
-};
 pub use render::{render, render_get_warning, render_post_warning};
 use std::sync::Arc;
 use strum::IntoEnumIterator;
 use tracing::{info, info_span, instrument, Instrument, Span};
-#[cfg(feature = "renderdoc")]
-use {
-    renderdoc::{RenderDoc, V141},
-    tokio::sync::Mutex,
-};
 
 pub trait RenderRequestValidator {
     fn validate_mode(&self, mode: &RenderRequestMode) -> bool;
@@ -46,18 +37,17 @@ pub trait RenderRequestValidator {
 }
 
 #[derive(Clone)]
-pub struct NMSRState<'a> {
+pub struct NMSRState {
     pub resolver: Arc<RenderRequestResolver>,
     pub armor_manager: Option<Arc<VanillaMinecraftArmorManager>>,
-    pub graphics_context: Arc<GraphicsContext<'a>>,
-    pools: Arc<GraphicsContextPools<'a>>,
+    images: Arc<std::sync::Mutex<render::Images>>,
+    rendering: Arc<KeyedLocks<u128>>,
+    worker: Arc<worker::Worker>,
     cache_config: ModelCacheConfiguration,
     features_config: FeaturesConfiguration,
-    #[cfg(feature = "renderdoc")]
-    pub render_doc: Arc<Mutex<RenderDoc<V141>>>,
 }
 
-impl<'a> RenderRequestValidator for NMSRState<'a> {
+impl RenderRequestValidator for NMSRState {
     fn validate_mode(&self, mode: &RenderRequestMode) -> bool {
         !self.features_config.disabled_modes.contains(mode)
     }
@@ -83,67 +73,41 @@ impl<'a> RenderRequestValidator for NMSRState<'a> {
     }
 }
 
-impl<'a> NMSRState<'a> {
+async fn armor_manager(
+    config: &NmsrConfiguration,
+) -> Result<Option<Arc<VanillaMinecraftArmorManager>>> {
+    let armor_manager = if config
+        .features
+        .as_ref()
+        .is_some_and(|f| f.disable_armor_rendering)
+    {
+        None
+    } else {
+        Some(Arc::new(
+            VanillaMinecraftArmorManager::new("cache".into()).await?,
+        ))
+    };
+
+    Ok(armor_manager)
+}
+
+impl NMSRState {
     pub async fn new(config: &NmsrConfiguration) -> Result<Self> {
         let mojang_client = MojangClient::new(Arc::new(config.mojank.clone()))?;
         let cache_config = Self::setup_default_skin_cache_biases(config.caching.clone());
         let model_cache = ModelCache::new("cache".into(), cache_config).await?;
 
-        let rendering_config = config.rendering.clone();
-
         let resolver = RenderRequestResolver::new(model_cache, Arc::new(mojang_client));
-
-        #[cfg(feature = "renderdoc")]
-        let mut rd: RenderDoc<V141> = RenderDoc::new()?;
-
-        #[cfg(feature = "renderdoc")]
-        {
-            rd.set_capture_file_path_template("captures/nmsr");
-        }
-
-        let graphics_context = GraphicsContext::new(GraphicsContextDescriptor {
-            backends: Some(Backends::all()),
-            surface_provider: Box::new(|_| None),
-            default_size: (0, 0), // can be zero since we don't provide any surface
-            texture_format: None,
-            features: Features::TEXTURE_ADAPTER_SPECIFIC_FORMAT_FEATURES,
-            limits: None,
-            blend_state: None,
-            sample_count: rendering_config.as_ref().map(|c| c.sample_count),
-            use_smaa: rendering_config.as_ref().map(|c| c.use_smaa),
-        })
-        .await?;
-
-        let graphics_context = Arc::new(graphics_context);
-
-        let pools = GraphicsContextPools::new(graphics_context.clone())?;
-
-        let armor_manager = if config
-            .features
-            .as_ref()
-            .is_some_and(|f| f.disable_armor_rendering)
-        {
-            None
-        } else {
-            Some(Arc::new(
-                VanillaMinecraftArmorManager::new("cache".into()).await?,
-            ))
-        };
 
         Ok(Self {
             resolver: Arc::new(resolver),
-            graphics_context,
-            pools: Arc::new(pools),
+            images: Arc::default(),
+            rendering: Arc::new(KeyedLocks::new()),
+            worker: worker::Worker::new(),
             cache_config: config.caching.clone(),
-            armor_manager,
+            armor_manager: armor_manager(config).await?,
             features_config: config.features.clone().unwrap_or_default(),
-            #[cfg(feature = "renderdoc")]
-            render_doc: Arc::new(Mutex::new(rd)),
         })
-    }
-
-    pub async fn create_scene_context(&self) -> Result<Object<SceneContextPoolManager<'a>>> {
-        Ok(self.pools.create_scene_context().await?)
     }
 
     #[allow(unused_variables)]
@@ -318,56 +282,12 @@ impl<'a> NMSRState<'a> {
 
         let resolve_cache_biases_span = info_span!("resolve_cache_biases");
 
-        let (entries, resolved_entries) = async_scoped::TokioScope::scope_and_block(|s| {
+        async_scoped::TokioScope::scope_and_block(|s| {
             for entry in self.cache_config.cache_biases.keys() {
                 s.spawn(
                     resolve_entry(&self.resolver, entry.clone())
                         .instrument(Span::none())
                         .instrument(resolve_cache_biases_span.clone()),
-                );
-            }
-
-            self.cache_config.cache_biases.keys().take(5).cloned()
-        });
-
-        info!("Resolved all cache biases, prewarming renderer now.");
-
-        let prewarm_renderer_span = info_span!("prewarm_renderer");
-
-        async_scoped::TokioScope::scope_and_block(|s| {
-            for result in resolved_entries.into_iter().zip(entries) {
-                let (Ok(Ok(resolved)), entry) = result else {
-                    continue;
-                };
-
-                s.spawn(
-                    async move {
-                        // Prewarm our renderer by actually rendering a few requests.
-                        // This will ensure that the renderer is initialized and ready to go when we start serving requests.
-                        let request = RenderRequest::new_from_excluded_features(
-                            RenderRequestMode::FullBody,
-                            entry,
-                            None,
-                            EnumSet::empty(),
-                            None,
-                        );
-
-                        for mode in
-                            RenderRequestMode::iter().filter(|m| m.uses_rendering_pipeline())
-                        {
-                            let mut req = request.clone();
-                            req.mode = mode;
-
-                            let resolved = resolved.clone();
-
-                            drop(
-                                render_model::internal_render_model(&mut req, &self, &resolved)
-                                    .instrument(Span::none())
-                                    .await,
-                            )
-                        }
-                    }
-                    .instrument(prewarm_renderer_span.clone()),
                 );
             }
         });
