@@ -26,6 +26,14 @@ impl RenderRequestEntry {
         Self::PlayerSkin(skin, cape)
     }
 
+    pub(crate) fn texture_hash(hash: String) -> Self {
+        if DefaultSkinResolver::is_default_skin_hash(&hash) {
+            Self::DefaultSkinTextureHash(hash)
+        } else {
+            Self::TextureHash(hash)
+        }
+    }
+
     pub(crate) fn default_skin_hash(skin: DefaultSkin, is_slim: bool) -> RenderRequestEntry {
         // TODO: Move to CoW
         Self::DefaultSkinTextureHash(
@@ -72,7 +80,7 @@ impl TryFrom<String> for RenderRequestEntry {
                 "}));
             }
 
-            Ok(Self::TextureHash(value))
+            Ok(Self::texture_hash(value))
         } else if value.len() <= 16
             && value
                 .chars()

@@ -9,9 +9,9 @@ use axum::{
     http::HeaderValue,
     response::{IntoResponse, Response},
 };
-use http::HeaderName;
+use http::{HeaderMap, HeaderName, StatusCode};
 use hyper::{
-    header::{CACHE_CONTROL, CONTENT_TYPE},
+    header::{CACHE_CONTROL, CONTENT_TYPE, ETAG, IF_NONE_MATCH},
     Method,
 };
 use tracing::instrument;
@@ -33,10 +33,11 @@ const NMSR_FALLBACK_HEADER: HeaderName = HeaderName::from_static("x-nmsr-fallbac
 const NMSR_FALLBACK_TRUE_VALUE: HeaderValue = HeaderValue::from_static("True");
 
 #[axum::debug_handler]
-#[instrument(skip(state, method))]
+#[instrument(skip(state, method, headers))]
 pub async fn render(
     state: State<NMSRState>,
     method: Method,
+    headers: HeaderMap,
     mut request: RenderRequest,
 ) -> Result<Response> {
     let resolved = state.resolver.resolve(&request).await?;
@@ -44,8 +45,6 @@ pub async fn render(
     let stale = resolved.is_stale;
     let mut res = if request.mode.is_blockbench_export() {
         internal_bbmodel_export(state, method, request, resolved).await?
-    } else if method == Method::HEAD {
-        ([(CONTENT_TYPE, HeaderValue::from_static(IMAGE_PNG_MIME))]).into_response()
     } else {
         let result = match request.mode {
             RenderRequestMode::Skin | RenderRequestMode::Cape => {
@@ -53,7 +52,7 @@ pub async fn render(
                     .await?
                     .into()
             }
-            _ if method == Method::GET
+            _ if (method == Method::GET || method == Method::HEAD)
                 && !request.mode.is_custom()
                 && !fallback
                 && !stale
@@ -68,6 +67,15 @@ pub async fn render(
         let mut image = create_image_response(result, &state, &request);
         if let Ok(value) = HeaderValue::from_str(&format!("\"{hash:x}\"")) {
             image.headers_mut().insert("etag", value);
+        }
+        if (method == Method::GET || method == Method::HEAD)
+            && image
+                .headers()
+                .get(ETAG)
+                .is_some_and(|tag| matches_etag(&headers, tag))
+        {
+            *image.status_mut() = StatusCode::NOT_MODIFIED;
+            *image.body_mut() = axum::body::Body::empty();
         }
         image
     };
@@ -104,4 +112,15 @@ where
         .insert(CONTENT_TYPE, HeaderValue::from_static(IMAGE_PNG_MIME));
 
     response
+}
+
+fn matches_etag(headers: &HeaderMap, etag: &HeaderValue) -> bool {
+    headers.get_all(IF_NONE_MATCH).iter().any(|value| {
+        value.to_str().is_ok_and(|list| {
+            list.split(',').any(|item| {
+                let item = item.trim();
+                item == "*" || item.strip_prefix("W/").unwrap_or(item) == etag
+            })
+        })
+    })
 }

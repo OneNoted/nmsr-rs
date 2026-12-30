@@ -7,7 +7,12 @@ use hyper_util::{
     client::legacy::{connect::HttpConnector, Client},
     rt::TokioExecutor,
 };
-use std::{net::IpAddr, time::Duration};
+use std::{
+    collections::HashMap,
+    net::IpAddr,
+    sync::Mutex,
+    time::{Duration, Instant},
+};
 use tower::{
     balance::p2c::Balance,
     discover::ServiceList,
@@ -42,6 +47,7 @@ pub struct NmsrHttpClient {
     inner: HttpService,
     timeout: Duration,
     retries: usize,
+    retry_after: Mutex<HashMap<http::uri::Authority, Instant>>,
 }
 
 impl NmsrHttpClient {
@@ -111,6 +117,7 @@ impl NmsrHttpClient {
             inner,
             timeout: Duration::from_secs(request_timeout_seconds),
             retries: request_retries_count,
+            retry_after: Mutex::default(),
         }
     }
 
@@ -127,14 +134,41 @@ impl NmsrHttpClient {
             .uri(url)
             .body(Empty::new())?;
         let exchange = async {
+            let authority = request
+                .uri()
+                .authority()
+                .ok_or_else(|| MojangRequestError::InvalidTextureUrlError(url.to_owned()))?;
             let mut retries = self.retries;
             let response = loop {
+                if self
+                    .retry_after
+                    .lock()
+                    .unwrap()
+                    .get(authority)
+                    .is_some_and(|until| *until > Instant::now())
+                {
+                    return Err(MojangRequestError::MojangFetchRequestError(
+                        "Rate limited".into(),
+                    ));
+                }
                 match self.inner.clone().oneshot(request.clone()).await {
                     Ok(response) => break response,
                     Err(_) if retries > 0 => retries -= 1,
                     Err(error) => return Err(MojangRequestError::BoxedRequestError(error)),
                 }
             };
+            if response.status() == StatusCode::TOO_MANY_REQUESTS {
+                let wait = response
+                    .headers()
+                    .get(http::header::RETRY_AFTER)
+                    .and_then(|v| v.to_str().ok())
+                    .and_then(|v| v.parse::<u64>().ok())
+                    .unwrap_or(1);
+                let until = Instant::now() + Duration::from_secs(wait.min(300));
+                let mut deferred = self.retry_after.lock().unwrap();
+                let previous = deferred.entry(authority.clone()).or_insert(until);
+                *previous = (*previous).max(until);
+            }
             if response.status().is_server_error()
                 || response.status() == StatusCode::TOO_MANY_REQUESTS
             {

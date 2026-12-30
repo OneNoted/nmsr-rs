@@ -44,8 +44,11 @@ impl Default for LeatherArmorColor {
 }
 
 impl VanillaMinecraftArmorMaterial {
-    const fn layer_count() -> usize {
-        2
+    const fn layer_count(self) -> usize {
+        match self {
+            Self::Turtle => 1,
+            _ => 2,
+        }
     }
 
     #[must_use]
@@ -66,7 +69,7 @@ impl VanillaMinecraftArmorMaterial {
 
     #[must_use]
     pub fn get_layer_names(&self) -> Vec<String> {
-        let result = (0..Self::layer_count()).map(|i| (i + 1).to_string());
+        let result = (0..self.layer_count()).map(|i| (i + 1).to_string());
 
         if self.has_overlay() {
             result
@@ -399,5 +402,40 @@ impl TryFrom<VanillaMinecraftArmorMaterial> for VanillaMinecraftArmorTrimMateria
             | VanillaMinecraftArmorMaterial::Turtle
             | VanillaMinecraftArmorMaterial::Chainmail => Err(()),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use nmsr_rendering::high_level::model::PlayerArmorSlots;
+
+    #[tokio::test]
+    async fn missing_base_skips_its_trims_and_missing_trim_keeps_the_base() {
+        let root = std::env::temp_dir().join(format!("nmsr-armor-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(root.join("trims")).unwrap();
+        std::fs::create_dir_all(root.join("material")).unwrap();
+        let manager = manager::VanillaMinecraftArmorManager::new(root.clone());
+        let helmet = VanillaMinecraftArmorMaterialData::new(VanillaMinecraftArmorMaterial::Turtle)
+            .with_trim(
+                VanillaMinecraftArmorTrim::Bolt,
+                VanillaMinecraftArmorTrimMaterial::Gold,
+            );
+        let slots = PlayerArmorSlots {
+            helmet: Some(helmet),
+            ..Default::default()
+        };
+        let trim = root.join("trims/bolt.png");
+        let base = root.join("material/turtle_layer_1.png");
+        let pixels = image::RgbaImage::from_pixel(64, 64, image::Rgba([32, 32, 32, 255]));
+        pixels.save(&trim).unwrap();
+        let (empty, _) = manager.create_armor_texture(&slots).await.unwrap();
+        assert!(empty.pixels().all(|p| p[3] == 0));
+        std::fs::rename(&trim, &base).unwrap();
+        let (present, _) = manager.create_armor_texture(&slots).await.unwrap();
+        assert_eq!(present.get_pixel(8, 8), pixels.get_pixel(8, 8));
+        std::fs::write(&base, b"broken png").unwrap();
+        assert!(manager.create_armor_texture(&slots).await.is_err());
+        std::fs::remove_dir_all(root).unwrap();
     }
 }

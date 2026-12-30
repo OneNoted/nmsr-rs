@@ -170,8 +170,8 @@ pub enum MojangRequestError {
 pub enum ArmorManagerError {
     #[error("Unable to parse armor: {0}")]
     ArmorParseError(#[from] strum::ParseError),
-    #[error("Missing Armor texture: {0:?}")]
-    MissingArmorTextureError(PathBuf),
+    #[error("Unable to read armor texture {0:?}: {1}")]
+    ArmorTextureReadError(PathBuf, std::io::Error),
     #[error("Unable to load armor texture for {0:?}: {1}")]
     ArmorTextureLoadError(PathBuf, image::error::ImageError),
     #[error("Unable to upgrade armor texture to 64x64")]

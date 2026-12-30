@@ -130,7 +130,7 @@ where
         };
         let _guard = self.lock(&path).lock().await;
         let mut stale = None;
-        if let Some((marker_path, expired)) = self.marker(entry, &path).await? {
+        if let Some((marker_path, expired, _)) = self.marker(entry, &path).await? {
             let marker = self
                 .handler
                 .read_marker(entry, &self.config, &marker_path)
@@ -165,7 +165,11 @@ where
         Ok((value, false))
     }
 
-    async fn marker(&self, entry: &Key, path: &Path) -> Result<Option<(PathBuf, bool)>> {
+    async fn marker(
+        &self,
+        entry: &Key,
+        path: &Path,
+    ) -> Result<Option<(PathBuf, bool, std::time::SystemTime)>> {
         let marker = self.marker_path(entry, path).await?;
         let modified = match fs::metadata(&marker).await {
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
@@ -179,7 +183,7 @@ where
             Self::invalidate_self(entry, path).await?;
             return Ok(None);
         }
-        Ok(Some((marker, age > fresh)))
+        Ok(Some((marker, age > fresh, modified)))
     }
 
     async fn marker_path(&self, entry: &Key, path: &Path) -> Result<PathBuf> {
@@ -246,6 +250,7 @@ where
         ))?;
 
         let mut stream = ReadDirStream::new(entries);
+        let mut candidates = Vec::new();
 
         while let Some(file) = stream.next().await {
             let file = file.explain(format!(
@@ -257,10 +262,32 @@ where
 
             if let Some(key) = self.handler.read_key_from_path(&self.config, &path).await? {
                 let _guard = self.lock(&path).lock().await;
-                self.marker(&key, &path).instrument(Span::none()).await?;
+                if let Some((marker, _, written)) =
+                    self.marker(&key, &path).instrument(Span::none()).await?
+                {
+                    if self.handler.lifetime(&key, &self.config).0 != Duration::MAX {
+                        candidates.push((written, path.clone(), marker));
+                    }
+                }
             }
         }
 
+        let excess = candidates.len().saturating_sub(8192);
+        if excess > 0 {
+            candidates.select_nth_unstable(excess);
+            for (written, path, marker) in candidates.into_iter().take(excess) {
+                let _guard = self.lock(&path).lock().await;
+                if marker
+                    .metadata()
+                    .and_then(|m| m.modified())
+                    .is_ok_and(|t| t == written)
+                {
+                    if let Some(key) = self.handler.read_key_from_path(&self.config, &path).await? {
+                        Self::invalidate_self(&key, &path).await?;
+                    }
+                }
+            }
+        }
         Ok(())
     }
 }

@@ -31,6 +31,10 @@ pub mod default_skins;
 pub mod geyser;
 pub mod mojang;
 
+tokio::task_local! {
+    static DEADLINE: tokio::time::Instant;
+}
+
 pub struct RenderRequestResolver {
     model_cache: ModelCache,
     mojang_requests_client: Arc<MojangClient>,
@@ -583,57 +587,60 @@ impl RenderRequestResolver {
     }
 
     pub async fn resolve(&self, request: &RenderRequest) -> Result<ResolvedRenderRequest> {
-        let resolved = self.resolve_raw(request).await;
+        let start = tokio::time::Instant::now();
+        let resolved = DEADLINE
+            .scope(
+                start + std::time::Duration::from_millis(850),
+                self.resolve_raw(request),
+            )
+            .await;
 
-        // TODO: Clean-up this code.
-        if let Err(_) = &resolved {
-            if self
-                .mojang_requests_client
-                .mojank_config()
-                .use_default_skins_when_missing
-            {
-                let uuid = match &request.entry {
-                    RenderRequestEntry::GeyserPlayerUuid(u)
-                    | RenderRequestEntry::MojangOfflinePlayerUuid(u)
-                    | RenderRequestEntry::MojangPlayerUuid(u) => Some(*u),
-                    RenderRequestEntry::TextureHash(_)
-                    | RenderRequestEntry::DefaultSkinTextureHash(_)
-                    | RenderRequestEntry::PlayerSkin(_, _) => None,
-                    RenderRequestEntry::MojangPlayerName(_) => Some(Uuid::new_v4()),
-                };
-
-                if let Some(uuid) = uuid {
-                    let optional_slim_model =
-                        request.model.map(|m| m == RenderRequestEntryModel::Alex);
-
-                    let (default_skin, is_default_slim) =
-                        DefaultSkinResolver::resolve_default_skin_for_uuid_parts(
-                            uuid,
-                            optional_slim_model,
-                        );
-
-                    let new_entry =
-                        RenderRequestEntry::default_skin_hash(default_skin, is_default_slim);
-
-                    // I didn't really want to clone the entire request, but I don't see a way around it.
-                    let mut new_request = request.clone();
-                    new_request.entry = new_entry;
-
-                    let mut result = self.resolve_raw(&new_request).await?;
-                    // Hijhack the model to be the same as the original request.
-                    result.model = if is_default_slim {
-                        RenderRequestEntryModel::Alex
-                    } else {
-                        RenderRequestEntryModel::Steve
-                    };
-                    result.is_fallback_textures = true;
-
-                    return Ok(result);
-                }
-            }
+        let Err(error) = resolved else {
+            return resolved;
+        };
+        if !self
+            .mojang_requests_client
+            .mojank_config()
+            .use_default_skins_when_missing
+        {
+            return Err(error);
         }
-
-        resolved
+        let uuid = match &request.entry {
+            RenderRequestEntry::GeyserPlayerUuid(u)
+            | RenderRequestEntry::MojangOfflinePlayerUuid(u)
+            | RenderRequestEntry::MojangPlayerUuid(u) => *u,
+            RenderRequestEntry::MojangPlayerName(name) => {
+                Uuid::from_u128(xxh3_128(name.to_ascii_lowercase().as_bytes()))
+            }
+            _ => return Err(error),
+        };
+        let (default, slim) = DefaultSkinResolver::resolve_default_skin_for_uuid_parts(
+            uuid,
+            request
+                .model
+                .map(|model| model == RenderRequestEntryModel::Alex),
+        );
+        let hash = DefaultSkinResolver::resolve_default_skin(default, slim);
+        let skin = DEADLINE
+            .scope(
+                start + std::time::Duration::from_secs(1),
+                self.mojang_requests_client.fetch_texture_from_mojang(
+                    hash,
+                    None,
+                    MojangTextureRequestType::DefaultSkin,
+                ),
+            )
+            .await?;
+        Ok(ResolvedRenderRequest {
+            model: if slim {
+                RenderRequestEntryModel::Alex
+            } else {
+                RenderRequestEntryModel::Steve
+            },
+            textures: BTreeMap::from([(ResolvedRenderEntryTextureType::Skin, skin)]),
+            is_fallback_textures: true,
+            is_stale: false,
+        })
     }
 
     async fn resolve_raw(&self, request: &RenderRequest) -> Result<ResolvedRenderRequest> {

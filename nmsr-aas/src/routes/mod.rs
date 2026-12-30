@@ -1,7 +1,7 @@
 pub mod bbmodel_export;
 pub mod extractors;
-pub mod query;
 mod images;
+pub mod query;
 mod render;
 mod render_model;
 mod render_skin;
@@ -10,7 +10,7 @@ use crate::{
     config::{FeaturesConfiguration, ModelCacheConfiguration, NmsrConfiguration},
     error::Result,
     model::{
-        armor::manager::VanillaMinecraftArmorManager,
+        armor::{manager::VanillaMinecraftArmorManager, VanillaMinecraftArmorMaterial},
         request::{
             cache::{CacheBias, ModelCache},
             entry::RenderRequestEntry,
@@ -63,28 +63,29 @@ impl RenderRequestValidator for NMSRState {
 
         request.features.remove_all(disabled_features);
 
-        if let (None, Some(extra)) = (&self.armor_manager, &mut request.extra_settings) {
-            extra.helmet.take();
-            extra.chestplate.take();
-            extra.leggings.take();
-            extra.boots.take();
+        if let Some(extra) = &mut request.extra_settings {
+            if self.armor_manager.is_none() {
+                extra.helmet = None;
+            }
+            for slot in [&mut extra.chestplate, &mut extra.leggings, &mut extra.boots] {
+                slot.take_if(|armor| {
+                    self.armor_manager.is_none()
+                        || armor.material == VanillaMinecraftArmorMaterial::Turtle
+                });
+            }
         }
     }
 }
 
-async fn armor_manager(
-    config: &NmsrConfiguration,
-) -> Result<Option<Arc<VanillaMinecraftArmorManager>>> {
+fn armor_manager(config: &NmsrConfiguration) -> Option<Arc<VanillaMinecraftArmorManager>> {
     if config
         .features
         .as_ref()
         .is_some_and(|f| f.disable_armor_rendering)
     {
-        return Ok(None);
+        return None;
     }
-    Ok(Some(Arc::new(
-        VanillaMinecraftArmorManager::new("cache".into()).await?,
-    )))
+    Some(Arc::new(VanillaMinecraftArmorManager::new("assets".into())))
 }
 
 impl NMSRState {
@@ -101,7 +102,7 @@ impl NMSRState {
             images: Arc::default(),
             worker: worker::Worker::new(),
             cache_config: config.caching.clone(),
-            armor_manager: armor_manager(config).await?,
+            armor_manager: armor_manager(config),
             features_config: config.features.clone().unwrap_or_default(),
         })
     }

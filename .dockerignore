@@ -1,1 +1,6 @@
-target/
+target
+**/target
+cache
+.git
+benchmarks
+/assets

@@ -198,6 +198,9 @@ mod tests {
         let entry =
             RenderRequestEntry::MojangPlayerUuid(uuid!("ad4569f3-7576-4376-a7c7-8e8cfcd9b832"));
 
+        let skin_features = EnumSet::only(RenderRequestFeatures::UnProcessedSkin);
+        #[cfg(feature = "ears")]
+        let skin_features = skin_features | RenderRequestFeatures::Ears;
         let expected = HashMap::from([
             (
                 "http://localhost:8621/skin/ad4569f3-7576-4376-a7c7-8e8cfcd9b832",
@@ -205,7 +208,7 @@ mod tests {
                     mode: RenderRequestMode::Skin,
                     entry: entry.clone(),
                     model: None,
-                    features: EnumSet::only(RenderRequestFeatures::UnProcessedSkin),
+                    features: skin_features,
                     extra_settings: None
                 },
             ),
@@ -215,7 +218,7 @@ mod tests {
                     mode: RenderRequestMode::Skin,
                     entry: entry.clone(),
                     model: None,
-                    features: EnumSet::only(RenderRequestFeatures::UnProcessedSkin),
+                    features: skin_features,
                     extra_settings: None
                 },
             ),
@@ -225,7 +228,7 @@ mod tests {
                     mode: RenderRequestMode::Skin,
                     entry: entry.clone(),
                     model: Some(RenderRequestEntryModel::Alex),
-                    features: EnumSet::only(RenderRequestFeatures::UnProcessedSkin),
+                    features: skin_features,
                     extra_settings: None
                 },
             ),

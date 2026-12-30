@@ -74,7 +74,13 @@ impl MojangClient {
             MojangClientKind::NameLookup => &self.name_lookup_client,
         };
 
-        client.do_request(url, method, parent_span, on_error).await
+        let request = client.do_request(url, method, parent_span, on_error);
+        let Ok(deadline) = super::super::DEADLINE.try_with(|deadline| *deadline) else {
+            return request.await;
+        };
+        tokio::time::timeout_at(deadline, request)
+            .await
+            .map_err(|error| MojangRequestError::BoxedRequestError(Box::new(error)))?
     }
 
     pub async fn resolve_name_to_uuid<'a>(&self, name: &'a str) -> MojangRequestResult<Uuid> {
@@ -138,6 +144,19 @@ impl MojangClient {
         texture_url: Option<&str>,
         req_type: MojangTextureRequestType,
     ) -> MojangRequestResult<Vec<u8>> {
+        if req_type == MojangTextureRequestType::DefaultSkin
+            && self
+                .mojank_config
+                .default_skins_use_official_textures_server
+            && super::super::default_skins::DefaultSkinResolver::is_default_skin_hash(texture_id)
+        {
+            if let Ok(bytes) =
+                tokio::fs::read(std::path::Path::new("assets/defaults").join(texture_id)).await
+            {
+                return Ok(bytes);
+            }
+        }
+
         let url: Cow<str> = texture_url
             .map(|u| u.into())
             .unwrap_or_else(|| self.build_request_url(req_type, texture_id).into());
