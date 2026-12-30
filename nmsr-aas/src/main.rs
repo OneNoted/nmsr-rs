@@ -1,3 +1,4 @@
+#![recursion_limit = "256"]
 #![warn(clippy::all)]
 #![warn(clippy::pedantic)]
 #![warn(clippy::nursery)]
@@ -66,6 +67,13 @@ async fn main() -> anyhow::Result<()> {
 
     let config = NmsrConfiguration::with_layers(&layers).context("Unable to load configuration")?;
 
+    if std::env::args_os()
+        .nth(1)
+        .is_some_and(|arg| arg == routes::worker::ARG)
+    {
+        return routes::worker::serve(&config).await;
+    }
+
     let tracer_provider = setup_tracing(config.tracing.as_ref())?;
 
     info!("NickAc's Minecraft Skin Renderer - Git Commit {}", env!("VERGEN_IS_LITERALLY_TRASH__IT_DOES_NOT_WORK_AND_IT_ACTUALLY_BREAKS_EVERY_TIME_I_UPDATE_IT__LIKE_SERIOUSLY_HOW_IS_THAT_POSSIBLE___STOP_CHANGING_THE_DAMN_IMPLEMENTATION___I_JUST_WANT_A_STUPID_GIT_HASH"));
@@ -73,15 +81,7 @@ async fn main() -> anyhow::Result<()> {
 
     let state = NMSRState::new(&config).await?;
 
-    state.init().await?;
-
-    let adapter = &state.graphics_context.adapter.get_info();
-    let samples = &state.graphics_context.multisampling_strategy;
-
-    info!(
-        "Initialized state with adapter {:?} and using {:?} multisampling strategy",
-        adapter, samples
-    );
+    state.start_cache_cleanup_task();
 
     // build our application with a route
     let router = Router::new()

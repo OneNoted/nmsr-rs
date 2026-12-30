@@ -2,7 +2,6 @@ use super::{bbmodel_export::internal_bbmodel_export, NMSRState};
 use crate::{
     error::{RenderRequestError, Result},
     model::request::{RenderRequest, RenderRequestMode},
-    routes::render_model::internal_render_model,
     routes::render_skin::internal_render_skin_or_cape,
 };
 use axum::{
@@ -36,9 +35,9 @@ const NMSR_FALLBACK_TRUE_VALUE: HeaderValue = HeaderValue::from_static("True");
 #[axum::debug_handler]
 #[instrument(skip(state, method))]
 pub async fn render(
-    state: State<NMSRState<'static>>,
+    state: State<NMSRState>,
     method: Method,
-    mut request: RenderRequest,
+    request: RenderRequest,
 ) -> Result<Response> {
     let resolved = state.resolver.resolve(&request).await?;
     let is_fallback_textures = resolved.is_fallback_textures;
@@ -56,7 +55,7 @@ pub async fn render(
         RenderRequestMode::Skin | RenderRequestMode::Cape => {
             internal_render_skin_or_cape(&request, resolved).await
         }
-        _ => internal_render_model(&mut request, &state, &resolved).await,
+        _ => state.worker.render(&request, &resolved).await,
     }?;
 
     let mut res = create_image_response(result, &state, &request);

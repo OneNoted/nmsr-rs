@@ -59,7 +59,7 @@ impl ModelProjectImageIO for NMSRaaSImageIO {
 #[axum::debug_handler]
 #[instrument(skip(state, method))]
 pub(crate) async fn internal_bbmodel_export(
-    state: State<NMSRState<'static>>,
+    state: State<NMSRState>,
     method: Method,
     mut request: RenderRequest,
 ) -> Result<Response> {

@@ -21,7 +21,7 @@ pub use mode::*;
 
 use super::armor::VanillaMinecraftArmorMaterialData;
 
-#[derive(EnumSetType, EnumString, Debug, Display)]
+#[derive(serde::Serialize, serde::Deserialize, EnumSetType, EnumString, Debug, Display)]
 #[strum(serialize_all = "snake_case")]
 #[enumset(serialize_repr = "array")]
 pub enum RenderRequestFeatures {
@@ -54,7 +54,7 @@ fn is_false(value: &bool) -> bool {
     !value
 }
 
-#[derive(Debug, Clone, PartialEq, Default, IsEmpty)]
+#[derive(serde::Serialize, serde::Deserialize, Debug, Clone, PartialEq, Default, IsEmpty)]
 pub struct RenderRequestExtraSettings {
     pub yaw: Option<f32>,
     pub pitch: Option<f32>,
@@ -114,7 +114,7 @@ impl RenderRequestExtraSettings {
     }
 }
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(serde::Serialize, serde::Deserialize, Debug, Clone, PartialEq)]
 pub struct RenderRequest {
     pub mode: RenderRequestMode,
     pub entry: RenderRequestEntry,

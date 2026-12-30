@@ -36,7 +36,9 @@ pub struct RenderRequestResolver {
     mojang_requests_client: Arc<MojangClient>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+#[derive(
+    serde::Serialize, serde::Deserialize, Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord,
+)]
 pub enum ResolvedRenderEntryTextureType {
     Cape,
     Skin,
@@ -56,7 +58,9 @@ impl From<ResolvedRenderEntryTextureType> for &'static str {
 }
 
 #[allow(dead_code)]
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+#[derive(
+    serde::Serialize, serde::Deserialize, Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord,
+)]
 pub enum ResolvedRenderEntryEarsTextureType {
     Cape,
     Wings,
@@ -676,7 +680,7 @@ impl RenderRequestResolver {
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(serde::Serialize, serde::Deserialize, Debug, Clone)]
 pub struct ResolvedRenderRequest {
     pub model: RenderRequestEntryModel,
     #[debug(skip)]

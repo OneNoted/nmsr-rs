@@ -73,7 +73,6 @@ xxhash-rust = { version = "0.8", features = ["xxh3"] }
 uuid = { version = "1.19", features = ["serde"] }
 
 symlink = { version = "0.1" }
-async-scoped = { version = "0.9", features = ["use-tokio"] }
 humantime-serde = { version = "1.1" }
 serde_with = { version = "3.16" }
 
