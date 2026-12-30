@@ -35,6 +35,7 @@ twelf = { workspace = true, default-features = false, features = [
 # Serde - Serialization and Deserialization framework
 serde = { workspace = true }
 serde_json = { workspace = true }
+postcard = { version = "1.1", default-features = false, features = ["alloc"] }
 
 base64 = { workspace = true }
 
@@ -57,11 +58,11 @@ tokio = { workspace = true, features = [
     "fs",
     "sync",
     "signal",
+    "io-util",
+    "process",
     "rt-multi-thread",
 ] }
 
-# async-scoped - Scoped async tasks
-async-scoped = { workspace = true, features = ["use-tokio"] }
 
 # Tracing - Logging framework
 tracing = { workspace = true }

@@ -11,7 +11,18 @@ use tracing::instrument;
 
 use crate::error::{RenderRequestError, Result};
 
-#[derive(EnumString, Debug, PartialEq, Eq, Clone, Copy, EnumIter, Display)]
+#[derive(
+    serde::Serialize,
+    serde::Deserialize,
+    EnumString,
+    Debug,
+    PartialEq,
+    Eq,
+    Clone,
+    Copy,
+    EnumIter,
+    Display,
+)]
 #[strum(serialize_all = "snake_case")]
 pub enum RenderRequestMode {
     #[strum(serialize = "skin", serialize = "texture")]

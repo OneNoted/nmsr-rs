@@ -9,7 +9,7 @@ use crate::{
     model::{request::RenderRequest, resolver::ResolvedRenderRequest},
 };
 
-use super::{render_model::internal_render_model, NMSRState};
+use super::NMSRState;
 
 #[derive(Default)]
 pub(super) struct Images([Mutex<VecDeque<Image>>; 32]);
@@ -24,7 +24,7 @@ impl Images {
     pub async fn render(
         &self,
         request: &mut RenderRequest,
-        state: &NMSRState<'_>,
+        state: &NMSRState,
         resolved: &ResolvedRenderRequest,
     ) -> Result<Bytes> {
         let mut hash = Xxh3::new();
@@ -41,7 +41,7 @@ impl Images {
             return Ok(image.png.clone());
         }
         tracing::trace!("Rendered image cache miss");
-        let png = Bytes::from(internal_render_model(request, state, resolved).await?);
+        let png = Bytes::from(state.worker.render(request, resolved).await?);
         let capacity = 4 * 1024 * 1024 / self.0.len();
         if png.len() <= capacity {
             let mut used = images.iter().map(|i| i.png.len()).sum::<usize>();

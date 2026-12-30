@@ -3,7 +3,6 @@ pub mod manager;
 use std::collections::VecDeque;
 
 use derive_more::derive::{Deref, From};
-use image::Rgb;
 use nmsr_rendering::high_level::{
     model::{ArmorMaterial, PlayerArmorSlot},
     types::PlayerPartTextureType,
@@ -13,7 +12,17 @@ use strum::{Display, IntoEnumIterator, IntoStaticStr};
 use crate::error::{ArmorManagerError, ArmorManagerResult};
 
 #[derive(
-    Debug, Display, Clone, Copy, PartialEq, Eq, IntoStaticStr, strum::EnumString, strum::EnumIter,
+    serde::Serialize,
+    serde::Deserialize,
+    Debug,
+    Display,
+    Clone,
+    Copy,
+    PartialEq,
+    Eq,
+    IntoStaticStr,
+    strum::EnumString,
+    strum::EnumIter,
 )]
 pub enum VanillaMinecraftArmorMaterial {
     Chainmail,
@@ -25,12 +34,12 @@ pub enum VanillaMinecraftArmorMaterial {
     Turtle,
 }
 
-#[derive(Debug, Deref, From, Copy, Clone, PartialEq, Eq)]
-pub struct LeatherArmorColor(Rgb<u8>);
+#[derive(serde::Serialize, serde::Deserialize, Debug, Deref, From, Copy, Clone, PartialEq, Eq)]
+pub struct LeatherArmorColor([u8; 3]);
 
 impl Default for LeatherArmorColor {
     fn default() -> Self {
-        Self(Rgb([0xA0, 0x65, 0x40]))
+        Self([0xA0, 0x65, 0x40])
     }
 }
 
@@ -69,7 +78,18 @@ impl VanillaMinecraftArmorMaterial {
     }
 }
 
-#[derive(Debug, Display, Clone, Copy, PartialEq, Eq, strum::IntoStaticStr, strum::EnumIter)]
+#[derive(
+    serde::Serialize,
+    serde::Deserialize,
+    Debug,
+    Display,
+    Clone,
+    Copy,
+    PartialEq,
+    Eq,
+    strum::IntoStaticStr,
+    strum::EnumIter,
+)]
 pub enum VanillaMinecraftArmorTrim {
     Bolt,
     Coast,
@@ -111,7 +131,18 @@ impl VanillaMinecraftArmorTrim {
     }
 }
 
-#[derive(Debug, Display, Clone, Copy, PartialEq, Eq, strum::EnumIter, strum::IntoStaticStr)]
+#[derive(
+    serde::Serialize,
+    serde::Deserialize,
+    Debug,
+    Display,
+    Clone,
+    Copy,
+    PartialEq,
+    Eq,
+    strum::EnumIter,
+    strum::IntoStaticStr,
+)]
 pub enum VanillaMinecraftArmorTrimMaterial {
     Amethyst,
     Copper,
@@ -145,7 +176,7 @@ pub enum VanillaMinecraftArmorTrimPalette {
     Resin,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(serde::Serialize, serde::Deserialize, Debug, Clone, Copy, PartialEq, Eq)]
 pub struct VanillaMinecraftArmorTrimData {
     trim: VanillaMinecraftArmorTrim,
     material: VanillaMinecraftArmorTrimMaterial,
@@ -161,7 +192,7 @@ impl VanillaMinecraftArmorTrimData {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(serde::Serialize, serde::Deserialize, Debug, Clone, PartialEq, Eq)]
 pub struct VanillaMinecraftArmorMaterialData {
     pub material: VanillaMinecraftArmorMaterial,
     pub trims: Vec<VanillaMinecraftArmorTrimData>,
@@ -245,8 +276,7 @@ impl TryFrom<String> for VanillaMinecraftArmorMaterialData {
                 .collect::<Result<Vec<_>, _>>();
 
             if let Ok([r, g, b]) = rgb.as_deref() {
-                material =
-                    VanillaMinecraftArmorMaterial::Leather(LeatherArmorColor(Rgb([*r, *g, *b])));
+                material = VanillaMinecraftArmorMaterial::Leather(LeatherArmorColor([*r, *g, *b]));
             }
         }
 

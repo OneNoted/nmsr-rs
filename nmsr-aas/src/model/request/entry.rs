@@ -112,7 +112,20 @@ impl TryFrom<RenderRequestEntry> for String {
     }
 }
 
-#[derive(Debug, Default, Clone, Copy, FromRepr, Display, EnumString, EnumCount, PartialEq, Eq)]
+#[derive(
+    serde::Serialize,
+    serde::Deserialize,
+    Debug,
+    Default,
+    Clone,
+    Copy,
+    FromRepr,
+    Display,
+    EnumString,
+    EnumCount,
+    PartialEq,
+    Eq,
+)]
 pub enum RenderRequestEntryModel {
     #[default]
     #[strum(serialize = "steve", serialize = "wide")]
