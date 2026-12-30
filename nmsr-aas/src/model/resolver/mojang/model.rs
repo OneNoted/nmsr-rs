@@ -18,8 +18,19 @@ impl GameProfileTextureMetadata {
 
 #[derive(Deserialize, Debug)]
 pub struct GameProfileTexture {
-    url: String,
+    #[serde(deserialize_with = "texture_url")]
+    url: url::Url,
     metadata: Option<GameProfileTextureMetadata>,
+}
+
+fn texture_url<'de, D: Deserializer<'de>>(deserializer: D) -> Result<url::Url, D::Error> {
+    let raw = String::deserialize(deserializer)?;
+    let mut url = url::Url::parse(&raw).map_err(serde::de::Error::custom)?;
+    if url.host_str() == Some("textures.minecraft.net") && url.scheme() == "http" {
+        url.set_scheme("https")
+            .map_err(|()| serde::de::Error::custom("Invalid texture URL"))?;
+    }
+    Ok(url)
 }
 
 impl GameProfileTexture {
@@ -32,15 +43,35 @@ impl GameProfileTexture {
 
     #[must_use]
     pub fn url(&self) -> &str {
-        &self.url
+        self.url.as_str()
+    }
+
+    pub fn checked_url(&self, server: &str) -> MojangRequestResult<&str> {
+        let origin = &self.url[..url::Position::BeforePath];
+        if origin == crate::config::DEFAULT_TEXTURES_SERVER
+            || (matches!(self.url.scheme(), "http" | "https")
+                && self.url.username().is_empty()
+                && self.url.password().is_none()
+                && self.url.origin() == url::Url::parse(server)?.origin())
+        {
+            return Ok(self.url());
+        }
+        Err(MojangRequestError::InvalidTextureUrlError(
+            self.url.to_string(),
+        ))
     }
 
     pub fn hash(&self) -> MojangRequestResult<&str> {
         self.url
-            .split('/')
-            .last()
+            .path_segments()
+            .and_then(|mut segments| segments.next_back())
             .map(|s| s.strip_suffix(".png").unwrap_or(s))
-            .ok_or_else(|| MojangRequestError::InvalidTextureUrlError(self.url.clone()))
+            .filter(|s| {
+                !matches!(*s, "" | "." | "..")
+                    && s.bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+            })
+            .ok_or_else(|| MojangRequestError::InvalidTextureUrlError(self.url.to_string()))
     }
 }
 
@@ -105,7 +136,7 @@ fn from_properties<'de, D: Deserializer<'de>>(
             .decode(property.value)
             .map_err(serde::de::Error::custom)?;
 
-        let value = serde_json::from_slice(&decoded).unwrap();
+        let value = serde_json::from_slice(&decoded).map_err(serde::de::Error::custom)?;
 
         map.insert(property.name, value);
     }
@@ -159,5 +190,26 @@ pub mod test {
         println!("{profile:?}");
         println!("{:?}", textures.skin());
         println!("{:?}", textures.cape());
+    }
+}
+
+#[cfg(test)]
+mod texture_tests {
+    use super::*;
+
+    #[test]
+    fn official_textures_use_https() {
+        let texture: GameProfileTexture =
+            serde_json::from_str(r#"{"url":"http://textures.minecraft.net/texture/abc"}"#).unwrap();
+        assert_eq!(texture.url(), "https://textures.minecraft.net/texture/abc");
+    }
+
+    #[test]
+    fn texture_id_excludes_query_parameters() {
+        let texture: GameProfileTexture =
+            serde_json::from_str(r#"{"url":"https://example.org/abc.png?size=64"}"#).unwrap();
+        assert_eq!(texture.hash().unwrap(), "abc");
+        assert!(texture.checked_url("https://example.org").is_ok());
+        assert!(texture.checked_url("https://example.com").is_err());
     }
 }
