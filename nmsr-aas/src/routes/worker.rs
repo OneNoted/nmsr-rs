@@ -161,7 +161,7 @@ impl Renderer {
         Ok(Self {
             context: graphics_context,
             pools,
-            armor_manager: super::armor_manager(config).await?,
+            armor_manager: super::armor_manager(config),
             #[cfg(feature = "renderdoc")]
             render_doc: Mutex::new(rd),
         })

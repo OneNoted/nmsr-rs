@@ -1,7 +1,6 @@
 use std::path::PathBuf;
 
 use ears_rs::utils::upgrade_skin_if_needed;
-use hyper::Method;
 use image::{GenericImageView, RgbaImage};
 use nmsr_rendering::{
     high_level::{
@@ -10,25 +9,20 @@ use nmsr_rendering::{
     },
     low_level::Vec3,
 };
-use strum::IntoEnumIterator;
 use tokio::fs;
-use tracing::Span;
 
 use crate::{
-    error::{ArmorManagerError, ArmorManagerResult, ExplainableExt, MojangRequestError, Result},
+    error::{ArmorManagerError, ArmorManagerResult, Result},
     model::armor::LeatherArmorColor,
-    utils::http_client::NmsrHttpClient,
 };
 
 use super::{
-    VanillaMinecraftArmorMaterial, VanillaMinecraftArmorMaterialData, VanillaMinecraftArmorTrim,
+    VanillaMinecraftArmorMaterial, VanillaMinecraftArmorMaterialData,
     VanillaMinecraftArmorTrimData, VanillaMinecraftArmorTrimPalette,
 };
 
 pub struct VanillaMinecraftArmorManager {
-    client: NmsrHttpClient,
-    material_location: PathBuf,
-    trims_location: PathBuf,
+    assets: PathBuf,
 }
 
 enum VanillaArmorApplicable<'a> {
@@ -95,117 +89,8 @@ impl<'a> VanillaArmorApplicable<'a> {
 }
 
 impl VanillaMinecraftArmorManager {
-    pub async fn new(cache_path: PathBuf) -> Result<Self> {
-        let armor_location = cache_path.join("armor");
-
-        let material_location = armor_location.join("material");
-        let trims_location = armor_location.join("trims");
-
-        fs::create_dir_all(&material_location)
-            .await
-            .explain("Unable to create armor cache folder".to_string())?;
-
-        fs::create_dir_all(&trims_location)
-            .await
-            .explain("Unable to create armor cache folder".to_string())?;
-
-        let manager = Self {
-            client: NmsrHttpClient::new(20, 5 * 60 /* 5 minutes */, 5, &[], None),
-            material_location,
-            trims_location,
-        };
-
-        manager.init().await?;
-
-        Ok(manager)
-    }
-
-    fn get_material_file_path(&self, material: VanillaMinecraftArmorMaterial) -> PathBuf {
-        self.material_location.join(material.to_string())
-    }
-
-    fn get_trim_file_path(&self, trim: VanillaMinecraftArmorTrim) -> PathBuf {
-        self.trims_location.join(trim.to_string())
-    }
-
-    async fn init(&self) -> Result<()> {
-        self.download_materials().await?;
-        self.download_trims().await?;
-
-        Ok(())
-    }
-
-    async fn download_trims(&self) -> Result<()> {
-        for trim in VanillaMinecraftArmorTrim::iter() {
-            let trim_path = self.get_trim_file_path(trim);
-
-            fs::create_dir_all(&trim_path).await.explain(format!(
-                "Unable to create armor cache folder for trim {trim}"
-            ))?;
-
-            let layers = trim.get_layer_names();
-
-            for layer in layers {
-                let layer_path = trim_path.join(&layer);
-
-                if !layer_path.exists() {
-                    let url = format!(
-                        "https://raw.githubusercontent.com/NickAcPT/minecraft-assets/24w11a/assets/minecraft/textures/trims/models/armor/{name}",
-                        name = &layer
-                    );
-
-                    let bytes = self
-                        .client
-                        .do_request(&url, Method::GET, &Span::current(), || {
-                            MojangRequestError::InvalidTextureUrlError(url.clone())
-                        })
-                        .await?;
-
-                    fs::write(&layer_path, bytes)
-                        .await
-                        .explain(format!("Unable to write armor cache file for trim {layer}"))?;
-                }
-            }
-        }
-
-        Ok(())
-    }
-    async fn download_materials(&self) -> Result<()> {
-        for material in VanillaMinecraftArmorMaterial::iter() {
-            let material_path = self.get_material_file_path(material);
-            let material_name = material.to_string().to_lowercase();
-
-            fs::create_dir_all(&material_path).await.explain(format!(
-                "Unable to create armor cache folder for material {material}"
-            ))?;
-
-            let layers = material.get_layer_names();
-
-            for layer in layers {
-                let file_name = format!("{material_name}_layer_{layer}.png");
-                let layer_path = material_path.join(&file_name);
-
-                if !layer_path.exists() {
-                    let url = format!(
-                        "https://raw.githubusercontent.com/InventivetalentDev/minecraft-assets/1.20.1/assets/minecraft/textures/models/armor/{name}",
-                        name = &file_name
-                    );
-
-                    let bytes = self
-                        .client
-                        .do_request(&url, Method::GET, &Span::current(), || {
-                            MojangRequestError::InvalidTextureUrlError(url.clone())
-                        })
-                        .await?;
-
-                    fs::write(&layer_path, bytes).await.explain(format!(
-                        "Unable to write armor cache file for material {material}"
-                    ))?;
-                }
-            }
-        }
-
-        Ok(())
+    pub fn new(assets: PathBuf) -> Self {
+        Self { assets }
     }
 
     fn get_image_path(
@@ -214,8 +99,8 @@ impl VanillaMinecraftArmorManager {
         slot: PlayerArmorSlot,
     ) -> PathBuf {
         let root = match applicable {
-            VanillaArmorApplicable::Armor(data) => self.get_material_file_path(*data),
-            VanillaArmorApplicable::Trim(_, data) => self.get_trim_file_path(data.trim),
+            VanillaArmorApplicable::Armor(_) => self.assets.join("material"),
+            VanillaArmorApplicable::Trim(_, _) => self.assets.join("trims"),
         };
 
         root.join(applicable.get_layer_name(slot))
@@ -235,18 +120,14 @@ impl VanillaMinecraftArmorManager {
                 &mut output_armor_image
             };
 
-            let mut to_apply = vec![VanillaArmorApplicable::Armor(data.material)];
+            let armor = VanillaArmorApplicable::Armor(data.material);
+            if !self.apply_parts(&armor, slot, output_image).await? {
+                continue;
+            }
 
-            to_apply.append(
-                &mut data
-                    .trims
-                    .iter()
-                    .map(|trim| VanillaArmorApplicable::Trim(data.material, trim))
-                    .collect(),
-            );
-
-            for aplicable in to_apply {
-                self.apply_parts(&aplicable, slot, output_image).await?;
+            for trim in &data.trims {
+                let trim = VanillaArmorApplicable::Trim(data.material, trim);
+                self.apply_parts(&trim, slot, output_image).await?;
             }
         }
 
@@ -261,12 +142,19 @@ impl VanillaMinecraftArmorManager {
         applicable: &VanillaArmorApplicable<'_>,
         slot: PlayerArmorSlot,
         output_image: &mut RgbaImage,
-    ) -> ArmorManagerResult<()> {
+    ) -> ArmorManagerResult<bool> {
         let material_path = self.get_image_path(applicable, slot);
 
-        let bytes = fs::read(&material_path)
-            .await
-            .map_err(|_| ArmorManagerError::MissingArmorTextureError(material_path.clone()))?;
+        let bytes = match fs::read(&material_path).await {
+            Ok(bytes) => bytes,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+            Err(error) => {
+                return Err(ArmorManagerError::ArmorTextureReadError(
+                    material_path,
+                    error,
+                ))
+            }
+        };
 
         let mut image = image::load_from_memory(&bytes)
             .map_err(|e| ArmorManagerError::ArmorTextureLoadError(material_path.clone(), e))?
@@ -294,6 +182,6 @@ impl VanillaMinecraftArmorManager {
             }
         }
 
-        Ok(())
+        Ok(true)
     }
 }

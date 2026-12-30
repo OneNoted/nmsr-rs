@@ -63,9 +63,6 @@ tokio = { workspace = true, features = [
     "rt-multi-thread",
 ] }
 
-# async-scoped - Scoped async tasks
-async-scoped = { workspace = true, features = ["use-tokio"] }
-
 # Tracing - Logging framework
 tracing = { workspace = true }
 

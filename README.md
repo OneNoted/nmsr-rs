@@ -29,11 +29,14 @@ Moving off from a different avatar service? _We've got you covered._ Self-hostin
 2. Run `docker build -t nmsr .`
 3. Run `docker run -p 8080:8080 nmsr`
 
+The build downloads and verifies default skins, armour and trims. Keep the resulting image private. It runs as UID and GID 10001. With a read-only root filesystem, provide writable mounts at `/nmsr/cache` and `/tmp`. An empty cache is sufficient. See the [startup test](benchmarks/README.md#offline-startup) for the container settings and checks.
+
 ### No Docker
 
 1. Clone the repository.
-2. Run `cargo run --release --bin nmsr-aas`
-3. You're done! The service is now running on `http://localhost:8080`.
+2. Run `sh docker/assets.sh` from the repository root with `curl` and `sha256sum` installed. Keep the generated `assets/` directory beside `cache/` in the service working directory.
+3. Run `cargo run --release --bin nmsr-aas`
+4. The service is now running on `http://localhost:8080`.
 
 ## Supported render modes
 

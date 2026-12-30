@@ -1,4 +1,5 @@
 use super::model::GameProfile;
+use crate::model::resolver::default_skins::DefaultSkinResolver;
 use crate::{
     config::{
         MojankConfiguration, DEFAULT_TEXTURES_SERVER, DEFAULT_TEXTURES_SERVER_SKIN_URL_TEMPLATE,
@@ -133,6 +134,19 @@ impl MojangClient {
         texture_url: Option<&str>,
         req_type: MojangTextureRequestType,
     ) -> MojangRequestResult<Vec<u8>> {
+        if req_type == MojangTextureRequestType::DefaultSkin
+            && self
+                .mojank_config
+                .default_skins_use_official_textures_server
+            && DefaultSkinResolver::is_default_skin_hash(texture_id)
+        {
+            if let Ok(bytes) =
+                tokio::fs::read(std::path::Path::new("assets/defaults").join(texture_id)).await
+            {
+                return Ok(bytes);
+            }
+        }
+
         let url: Cow<str> = texture_url
             .map(|u| u.into())
             .unwrap_or_else(|| self.build_request_url(req_type, texture_id).into());

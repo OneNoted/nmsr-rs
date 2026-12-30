@@ -496,7 +496,6 @@ impl RenderRequestResolver {
                 model = None;
             }
             RenderRequestEntry::DefaultSkinTextureHash(skin_hash) => {
-                // Handle default skin textures. These have to go straight to Mojang, whether or not the user changed the config.
                 skin_texture = Some(
                     self.fetch_texture_from_mojang(
                         skin_hash,

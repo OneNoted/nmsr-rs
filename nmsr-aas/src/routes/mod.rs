@@ -9,7 +9,7 @@ use crate::{
     config::{FeaturesConfiguration, ModelCacheConfiguration, NmsrConfiguration},
     error::Result,
     model::{
-        armor::manager::VanillaMinecraftArmorManager,
+        armor::{manager::VanillaMinecraftArmorManager, VanillaMinecraftArmorMaterial},
         request::{
             cache::{CacheBias, ModelCache},
             entry::RenderRequestEntry,
@@ -17,7 +17,7 @@ use crate::{
         },
         resolver::{
             default_skins::DefaultSkin, mojang::client::MojangClient, KeyedLocks,
-            RenderRequestResolver, ResolvedRenderRequest,
+            RenderRequestResolver,
         },
     },
 };
@@ -27,7 +27,7 @@ use nmsr_rendering::high_level::camera::Camera;
 pub use render::{render, render_get_warning, render_post_warning};
 use std::sync::Arc;
 use strum::IntoEnumIterator;
-use tracing::{info, info_span, instrument, Instrument, Span};
+use tracing::{info, instrument};
 
 pub trait RenderRequestValidator {
     fn validate_mode(&self, mode: &RenderRequestMode) -> bool;
@@ -64,31 +64,29 @@ impl RenderRequestValidator for NMSRState {
 
         request.features.remove_all(disabled_features);
 
-        if let (None, Some(extra)) = (&self.armor_manager, &mut request.extra_settings) {
-            extra.helmet.take();
-            extra.chestplate.take();
-            extra.leggings.take();
-            extra.boots.take();
+        if let Some(extra) = &mut request.extra_settings {
+            if self.armor_manager.is_none() {
+                extra.helmet = None;
+            }
+            for slot in [&mut extra.chestplate, &mut extra.leggings, &mut extra.boots] {
+                slot.take_if(|armor| {
+                    self.armor_manager.is_none()
+                        || armor.material == VanillaMinecraftArmorMaterial::Turtle
+                });
+            }
         }
     }
 }
 
-async fn armor_manager(
-    config: &NmsrConfiguration,
-) -> Result<Option<Arc<VanillaMinecraftArmorManager>>> {
-    let armor_manager = if config
+fn armor_manager(config: &NmsrConfiguration) -> Option<Arc<VanillaMinecraftArmorManager>> {
+    if config
         .features
         .as_ref()
         .is_some_and(|f| f.disable_armor_rendering)
     {
-        None
-    } else {
-        Some(Arc::new(
-            VanillaMinecraftArmorManager::new("cache".into()).await?,
-        ))
-    };
-
-    Ok(armor_manager)
+        return None;
+    }
+    Some(Arc::new(VanillaMinecraftArmorManager::new("assets".into())))
 }
 
 impl NMSRState {
@@ -105,7 +103,7 @@ impl NMSRState {
             rendering: Arc::new(KeyedLocks::new()),
             worker: worker::Worker::new(),
             cache_config: config.caching.clone(),
-            armor_manager: armor_manager(config).await?,
+            armor_manager: armor_manager(config),
             features_config: config.features.clone().unwrap_or_default(),
         })
     }
@@ -229,18 +227,8 @@ impl NMSRState {
         }
     }
 
-    #[instrument(skip(self))]
-    pub(crate) async fn init(&self) -> Result<()> {
-        info!("Pre-loading our cache biases.");
-        self.preload_cache_biases().await?;
-
+    pub(crate) fn start_cache_cleanup_task(&self) {
         info!("Starting cache clean-up task");
-        self.start_cache_cleanup_task();
-
-        Ok(())
-    }
-
-    fn start_cache_cleanup_task(&self) {
         let mut interval = tokio::time::interval(self.cache_config.cleanup_interval);
 
         let resolver = self.resolver.clone();
@@ -260,39 +248,6 @@ impl NMSRState {
     #[instrument(name = "clean_cache", skip_all)]
     async fn do_cache_clean_up(resolver: Arc<RenderRequestResolver>) -> Result<()> {
         resolver.do_cache_clean_up().await
-    }
-
-    #[instrument(skip(self))]
-    async fn preload_cache_biases(&self) -> Result<()> {
-        #[inline]
-        async fn resolve_entry(
-            resolver: &RenderRequestResolver,
-            entry: RenderRequestEntry,
-        ) -> Result<ResolvedRenderRequest> {
-            let request = RenderRequest::new_from_excluded_features(
-                RenderRequestMode::Skin,
-                entry,
-                None,
-                EnumSet::empty(),
-                None,
-            );
-
-            resolver.resolve(&request).await
-        }
-
-        let resolve_cache_biases_span = info_span!("resolve_cache_biases");
-
-        async_scoped::TokioScope::scope_and_block(|s| {
-            for entry in self.cache_config.cache_biases.keys() {
-                s.spawn(
-                    resolve_entry(&self.resolver, entry.clone())
-                        .instrument(Span::none())
-                        .instrument(resolve_cache_biases_span.clone()),
-                );
-            }
-        });
-
-        Ok(())
     }
 
     fn setup_default_skin_cache_biases(

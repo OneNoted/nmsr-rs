@@ -81,7 +81,7 @@ async fn main() -> anyhow::Result<()> {
 
     let state = NMSRState::new(&config).await?;
 
-    state.init().await?;
+    state.start_cache_cleanup_task();
 
     // build our application with a route
     let router = Router::new()
