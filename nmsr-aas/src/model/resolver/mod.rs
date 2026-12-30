@@ -227,7 +227,8 @@ impl RenderRequestResolver {
     ) -> Result<Option<MojangTexture>> {
         if let Some(texture) = texture {
             let texture_id = texture.hash()?;
-            let texture_url = texture.url();
+            let texture_url = texture
+                .checked_url(&self.mojang_requests_client.mojank_config().textures_server)?;
 
             let texture = self
                 .fetch_texture_from_mojang(texture_id, Some(texture_url), req_type)
