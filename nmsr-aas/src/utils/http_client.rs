@@ -184,6 +184,13 @@ impl NmsrHttpClient {
                 unreachable!("Empty body should not error: {}", e)
             })))?;
 
+        let uri = request.uri();
+        if uri.port_u16() == Some(80)
+            || (uri.scheme_str() == Some("http") && uri.port_u16().is_none())
+        {
+            return Err(MojangRequestError::InvalidTextureUrlError(url.to_owned()));
+        }
+
         let host = request
             .uri()
             .authority()

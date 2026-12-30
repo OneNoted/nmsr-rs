@@ -1,5 +1,5 @@
 use super::model::GameProfile;
-use crate::model::resolver::default_skins::DefaultSkinResolver;
+use crate::model::resolver::{default_skins::DefaultSkinResolver, RESOLUTION_DEADLINE};
 use crate::{
     config::{
         MojankConfiguration, DEFAULT_TEXTURES_SERVER, DEFAULT_TEXTURES_SERVER_SKIN_URL_TEMPLATE,
@@ -7,6 +7,10 @@ use crate::{
     error::{MojangRequestError, MojangRequestResult},
     model::resolver::mojang::model::UsernameToUuidResponse,
     utils::http_client::{NmsrHttpClient, USER_AGENT},
+};
+use http::{
+    uri::{Authority, Scheme},
+    Uri,
 };
 use hyper::{body::Bytes, Method};
 use std::{borrow::Cow, sync::Arc};
@@ -75,7 +79,16 @@ impl MojangClient {
             MojangClientKind::NameLookup => &self.name_lookup_client,
         };
 
-        client.do_request(url, method, parent_span, not_found).await
+        let request = client.do_request(url, method, parent_span, not_found);
+        let Ok(deadline) = RESOLUTION_DEADLINE.try_with(|deadline| *deadline) else {
+            return request.await;
+        };
+        if tokio::time::Instant::now() >= deadline {
+            return Err(MojangRequestError::ResolutionTimeout);
+        }
+        tokio::time::timeout_at(deadline, request)
+            .await
+            .map_err(|_| MojangRequestError::ResolutionTimeout)?
     }
 
     pub async fn resolve_name_to_uuid<'a>(&self, name: &'a str) -> MojangRequestResult<Uuid> {
@@ -112,7 +125,7 @@ impl MojangClient {
 
         let url = format!(
             "{session_server}/session/minecraft/profile/{id_str}",
-            session_server = self.mojank_config.session_server
+            session_server = self.mojank_config.session_server.trim_end_matches('/')
         );
 
         let bytes = self
@@ -126,6 +139,37 @@ impl MojangClient {
             .await?;
 
         Ok(serde_json::from_slice(&bytes)?)
+    }
+
+    pub fn profile_texture_url(&self, raw: &str) -> MojangRequestResult<Uri> {
+        let invalid = || MojangRequestError::InvalidTextureUrlError(raw.to_owned());
+        let uri = raw.parse::<Uri>().map_err(|_| invalid())?;
+        let authority = uri.authority().ok_or_else(invalid)?;
+        if !matches!(uri.scheme_str(), Some("http" | "https")) || authority.as_str().contains('@') {
+            return Err(invalid());
+        }
+        if authority
+            .host()
+            .eq_ignore_ascii_case("textures.minecraft.net")
+        {
+            match (uri.scheme_str(), authority.port_u16()) {
+                (Some("http"), Some(80)) | (_, None | Some(443)) => {}
+                _ => return Err(invalid()),
+            }
+            let mut parts = uri.into_parts();
+            parts.scheme = Some(Scheme::HTTPS);
+            parts.authority = Some(Authority::from_static("textures.minecraft.net"));
+            return Uri::from_parts(parts).map_err(|_| invalid());
+        }
+        let configured = self
+            .mojank_config
+            .textures_server
+            .parse::<Uri>()
+            .map_err(|_| invalid())?;
+        if uri.scheme() != configured.scheme() || uri.authority() != configured.authority() {
+            return Err(invalid());
+        }
+        Ok(uri)
     }
 
     pub async fn fetch_texture_from_mojang(

@@ -32,6 +32,7 @@ enum Upstream {
     RateLimited { retry_after_secs: u64 },
     Missing,
     Skinless,
+    Stalled,
 }
 
 struct Fake {
@@ -67,6 +68,7 @@ async fn name_lookup(State(fake): State<Arc<Fake>>, Path(_): Path<String>) -> Re
         }
         Upstream::RateLimited { retry_after_secs } => rate_limited(retry_after_secs),
         Upstream::Missing => StatusCode::NOT_FOUND.into_response(),
+        Upstream::Stalled => std::future::pending().await,
     }
 }
 
@@ -80,6 +82,7 @@ async fn session_profile(State(fake): State<Arc<Fake>>, Path(_): Path<String>) -
         Upstream::Skinless => json!({}),
         Upstream::RateLimited { retry_after_secs } => return rate_limited(retry_after_secs),
         Upstream::Missing => return StatusCode::NO_CONTENT.into_response(),
+        Upstream::Stalled => return std::future::pending().await,
     };
     let value = STANDARD.encode(json!({ "textures": skins }).to_string());
 
@@ -339,4 +342,69 @@ async fn concurrent_identical_cold_requests_share_one_upstream_lookup() {
         assert_eq!(resolved, (TextureSource::Current, CUSTOM_SKIN));
     }
     assert_eq!(h.fake.name_lookups.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn stalled_profile_falls_back_without_writing_a_cache_entry_and_recovers() {
+    let h = harness_fresh_for(Duration::from_secs(60)).await;
+    h.fake.set(Upstream::Stalled);
+    let response = tokio::time::timeout(Duration::from_millis(1100), resolve(&h, &by_uuid()))
+        .await
+        .expect("stalled lookup exceeded its budget");
+    assert_eq!(
+        response,
+        (
+            TextureSource::Fallback(FallbackReason::UpstreamUnavailable),
+            DEFAULT_SKIN
+        )
+    );
+    for dir in ["names", "textures", "resolved"] {
+        assert!(h.cache_dir.join(dir).read_dir().unwrap().next().is_none());
+    }
+    h.fake.set(Upstream::Healthy);
+    assert_eq!(
+        resolve(&h, &by_uuid()).await,
+        (TextureSource::Current, CUSTOM_SKIN)
+    );
+}
+
+#[tokio::test]
+async fn stalled_refresh_serves_the_previous_skin_within_the_same_budget() {
+    let h = harness().await;
+    resolve(&h, &by_name()).await;
+    h.fake.set(Upstream::Stalled);
+    let response = tokio::time::timeout(Duration::from_millis(1100), resolve(&h, &by_name()))
+        .await
+        .expect("stale name and profile must share a deadline");
+    assert_eq!(response, (TextureSource::LastKnownGood, CUSTOM_SKIN));
+}
+
+#[tokio::test]
+async fn profile_urls_use_tls_for_mojang_and_only_accept_expected_origins() {
+    let h = harness().await;
+    let client = &h.resolver.mojang_requests_client;
+    for scheme in [
+        "http://textures.minecraft.net",
+        "http://TEXTURES.minecraft.net:80",
+        "https://textures.minecraft.net",
+    ] {
+        let url = client
+            .profile_texture_url(&format!("{scheme}/texture/{SKIN_HASH}"))
+            .unwrap();
+        assert_eq!(
+            url.to_string(),
+            format!("https://textures.minecraft.net/texture/{SKIN_HASH}")
+        );
+    }
+    for bad in [
+        "https://textures.minecraft.net.example.org",
+        "https://textures.minecraft.net@other.example.org",
+        "https://other.example.org@textures.minecraft.net",
+        "https://textures.minecraft.net:80",
+        "http://textures.minecraft.net:8080",
+        "http://127.0.0.1:1234",
+        "ftp://textures.minecraft.net",
+    ] {
+        assert!(client.profile_texture_url(bad).is_err(), "{bad}");
+    }
 }

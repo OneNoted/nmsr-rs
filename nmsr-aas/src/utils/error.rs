@@ -144,6 +144,8 @@ pub enum MojangRequestError {
     UrlParseError(#[from] url::ParseError),
     #[error("Http error: {0}")]
     HttpRequestError(#[from] hyper::http::Error),
+    #[error("Upstream resolution deadline exceeded")]
+    ResolutionTimeout,
     #[error("Request error: {0}")]
     BoxedRequestError(BoxError),
     #[error("Request error: {0}")]

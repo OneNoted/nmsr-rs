@@ -34,14 +34,6 @@ impl GameProfileTexture {
     pub fn url(&self) -> &str {
         &self.url
     }
-
-    pub fn hash(&self) -> MojangRequestResult<&str> {
-        self.url
-            .split('/')
-            .last()
-            .map(|s| s.strip_suffix(".png").unwrap_or(s))
-            .ok_or_else(|| MojangRequestError::InvalidTextureUrlError(self.url.clone()))
-    }
 }
 
 #[derive(Deserialize, Debug)]

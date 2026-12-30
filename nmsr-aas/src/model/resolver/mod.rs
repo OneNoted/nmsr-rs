@@ -28,6 +28,7 @@ use std::{
     sync::{Arc, PoisonError, Weak},
 };
 use strum::EnumCount;
+use tokio::time::{Duration, Instant};
 use tracing::{instrument, trace_span, warn, Instrument, Span};
 use uuid::Uuid;
 use xxhash_rust::xxh3::xxh3_128;
@@ -38,6 +39,12 @@ pub mod mojang;
 
 #[cfg(test)]
 mod tests;
+
+tokio::task_local! {
+    static RESOLUTION_DEADLINE: Instant;
+}
+
+const PLAYER_LOOKUP_BUDGET: Duration = Duration::from_millis(850);
 
 pub struct RenderRequestResolver {
     model_cache: ModelCache,
@@ -265,11 +272,23 @@ impl RenderRequestResolver {
         req_type: MojangTextureRequestType,
     ) -> Result<Option<MojangTexture>> {
         if let Some(texture) = texture {
-            let texture_id = texture.hash()?;
-            let texture_url = texture.url();
+            let texture_url = self
+                .mojang_requests_client
+                .profile_texture_url(texture.url())?;
+            let file = texture_url.path().rsplit('/').next().unwrap_or_default();
+            let texture_id = file.strip_suffix(".png").unwrap_or(file);
+            if matches!(texture_id, "" | "." | "..")
+                || !texture_id
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+            {
+                return Err(
+                    MojangRequestError::InvalidTextureUrlError(texture.url().to_owned()).into(),
+                );
+            }
 
             let texture = self
-                .fetch_texture_from_mojang(texture_id, Some(texture_url), req_type)
+                .fetch_texture_from_mojang(texture_id, Some(&texture_url.to_string()), req_type)
                 .await?;
 
             Ok(Some(texture))
@@ -689,7 +708,11 @@ impl RenderRequestResolver {
     }
 
     pub async fn resolve(&self, request: &RenderRequest) -> Result<ResolvedRenderRequest> {
-        let error = match self.resolve_raw(request).await {
+        let start = Instant::now();
+        let error = match RESOLUTION_DEADLINE
+            .scope(start + PLAYER_LOOKUP_BUDGET, self.resolve_raw(request))
+            .await
+        {
             Ok(resolved) => return Ok(resolved),
             Err(error) => error,
         };
@@ -721,18 +744,31 @@ impl RenderRequestResolver {
         let (default_skin, is_default_slim) =
             DefaultSkinResolver::resolve_default_skin_for_uuid_parts(uuid, optional_slim_model);
 
-        let mut new_request = request.clone();
-        new_request.entry = RenderRequestEntry::default_skin_hash(default_skin, is_default_slim);
-
-        let mut result = self.resolve_raw(&new_request).await?;
-        result.model = if is_default_slim {
-            RenderRequestEntryModel::Alex
+        let hash = DefaultSkinResolver::resolve_default_skin(default_skin, is_default_slim);
+        let skin = if let Some(texture) = self.model_cache.get_cached_texture(hash).await? {
+            texture.data
         } else {
-            RenderRequestEntryModel::Steve
+            RESOLUTION_DEADLINE
+                .scope(
+                    start + Duration::from_secs(1),
+                    self.mojang_requests_client.fetch_texture_from_mojang(
+                        hash,
+                        None,
+                        MojangTextureRequestType::DefaultSkin,
+                    ),
+                )
+                .await?
         };
-        result.source = TextureSource::Fallback(reason);
 
-        Ok(result)
+        Ok(ResolvedRenderRequest {
+            model: if is_default_slim {
+                RenderRequestEntryModel::Alex
+            } else {
+                RenderRequestEntryModel::Steve
+            },
+            textures: BTreeMap::from([(ResolvedRenderEntryTextureType::Skin, skin)]),
+            source: TextureSource::Fallback(reason),
+        })
     }
 
     async fn resolve_raw(&self, request: &RenderRequest) -> Result<ResolvedRenderRequest> {
