@@ -1,17 +1,18 @@
 use std::{
     borrow::Cow,
-    fs::Metadata,
+    future::Future,
     marker::PhantomData,
     path::{Path, PathBuf},
+    time::Duration,
 };
 
 use async_trait::async_trait;
 use derive_more::with_trait::Debug;
-use tokio::fs;
+use tokio::{fs, sync::Mutex};
 use tokio_stream::{wrappers::ReadDirStream, StreamExt};
 use tracing::{instrument, trace, trace_span, Instrument, Span};
 
-use crate::error::{ExplainableExt, Result};
+use crate::error::{ExplainableExt, MojangRequestError, NMSRaaSError, Result};
 
 pub struct CacheSystem<Key, ResultEntry, Config, Marker, Handler>
 where
@@ -19,6 +20,7 @@ where
     Handler: CacheHandler<Key, ResultEntry, Config, Marker> + Sync,
 {
     base_path: PathBuf,
+    locks: [Mutex<()>; 64],
     config: Config,
     handler: Handler,
     _phantom: PhantomData<(ResultEntry, Marker, Key)>,
@@ -43,16 +45,7 @@ where
     /// If the entry is not cached, this should return `None`.
     async fn get_cache_key(&self, entry: &Key, config: &Config) -> Result<Option<String>>;
 
-    /// Checks whether the given entry is expired.
-    ///
-    /// If the entry is expired, it will be removed from the cache if it exists.
-    fn is_expired(
-        &self,
-        entry: &Key,
-        config: &Config,
-        marker: &Marker,
-        marker_metadata: Metadata,
-    ) -> Result<bool>;
+    fn lifetime(&self, entry: &Key, config: &Config) -> (Duration, Duration);
 
     /// Writes the given entry to the cache.
     async fn write_cache(
@@ -94,11 +87,6 @@ where
         config: &Config,
         marker: &Path,
     ) -> Result<()>;
-
-    /// Whether to always overwrite the cache entry if it exists.
-    fn always_overwrite(&self) -> bool {
-        false
-    }
 }
 
 impl<Key, ResultEntry, Config, Marker, Handler>
@@ -114,6 +102,7 @@ where
 
         Ok(Self {
             base_path,
+            locks: std::array::from_fn(|_| Mutex::new(())),
             config,
             handler,
             _phantom: PhantomData,
@@ -126,83 +115,80 @@ where
         Ok(key.map(|k| self.base_path.join(k)))
     }
 
-    #[allow(clippy::missing_panics_doc)] // It doesn't panic, we check for None
-    pub async fn get_cached_entry(&self, entry: &Key) -> Result<Option<ResultEntry>> {
-        let path = self.get_cache_entry_path(entry).await?;
-
-        if let Some(path) = path {
-            let marker_expired_result = self
-                .get_marker_and_clean_expired_if_needed(entry, &path)
-                .await?;
-
-            if marker_expired_result.is_none() {
-                trace!("Haven't found marker or entry is expired for key {entry:?}");
-                return Ok(None);
-            }
-
-            let marker = marker_expired_result.unwrap();
-
-            let result = self
-                .handler
-                .read_cache(entry, &self.config, &path, &marker)
-                .await?;
-
-            if result.is_some() {
-                trace!("Cache entry found.");
-            } else {
-                trace!("Cache entry missing at path {}.", path.display());
-            }
-
-            Ok(result)
-        } else {
-            Ok(None)
-        }
+    fn lock(&self, path: &Path) -> &Mutex<()> {
+        let hash = xxhash_rust::xxh3::xxh3_64(path.as_os_str().as_encoded_bytes());
+        &self.locks[hash as usize % self.locks.len()]
     }
 
-    #[instrument(name = "check_entry", skip(self, path))]
-    async fn get_marker_and_clean_expired_if_needed(
+    pub async fn get_or_fetch(
         &self,
         entry: &Key,
-        path: &Path,
-    ) -> Result<Option<Marker>> {
-        if !path.exists() {
-            trace!("Cache entry path doesn't exist.");
-            return Ok(None);
+        fetch: impl Future<Output = Result<ResultEntry>>,
+    ) -> Result<(ResultEntry, bool)> {
+        let Some(path) = self.get_cache_entry_path(entry).await? else {
+            return Ok((fetch.await?, false));
+        };
+        let _guard = self.lock(&path).lock().await;
+        let mut stale = None;
+        if let Some((marker_path, expired)) = self.marker(entry, &path).await? {
+            let marker = self
+                .handler
+                .read_marker(entry, &self.config, &marker_path)
+                .await?;
+            if let Some(value) = self
+                .handler
+                .read_cache(entry, &self.config, &path, &marker)
+                .await?
+            {
+                if !expired {
+                    return Ok((value, false));
+                }
+                stale = Some(value);
+            }
         }
 
-        let marker_path = self.handler.get_marker_path(entry, &self.config).await?;
-        let marker_path = if marker_path.is_empty() {
+        let result = fetch.await;
+        if let Err(NMSRaaSError::MojangRequestError(
+            MojangRequestError::MojangFetchRequestError(_)
+            | MojangRequestError::BoxedRequestError(_),
+        )) = &result
+        {
+            if let Some(value) = stale {
+                return Ok((value, true));
+            }
+        }
+        if path.exists() {
+            Self::invalidate_self(entry, &path).await?;
+        }
+        let value = result?;
+        self.write(entry, &value, &path).await?;
+        Ok((value, false))
+    }
+
+    async fn marker(&self, entry: &Key, path: &Path) -> Result<Option<(PathBuf, bool)>> {
+        let marker = self.marker_path(entry, path).await?;
+        let modified = match fs::metadata(&marker).await {
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            result => result
+                .and_then(|m| m.modified())
+                .explain(format!("Unable to read marker for {entry:?}"))?,
+        };
+        let age = modified.elapsed().unwrap_or_default();
+        let (fresh, grace) = self.handler.lifetime(entry, &self.config);
+        if age > fresh.saturating_add(grace) {
+            Self::invalidate_self(entry, path).await?;
+            return Ok(None);
+        }
+        Ok(Some((marker, age > fresh)))
+    }
+
+    async fn marker_path(&self, entry: &Key, path: &Path) -> Result<PathBuf> {
+        let marker = self.handler.get_marker_path(entry, &self.config).await?;
+        Ok(if marker.is_empty() {
             path.to_owned()
         } else {
-            path.join(marker_path)
-        };
-
-        if !marker_path.exists() {
-            trace!("Cache entry path {} doesn't exist.", marker_path.display());
-            return Ok(None);
-        }
-        let marker = self
-            .handler
-            .read_marker(entry, &self.config, &marker_path)
-            .await?;
-        let marker_metadata = marker_path.metadata().explain(format!(
-            "Unable to read marker for entry {:?} ({})",
-            entry,
-            marker_path.display()
-        ))?;
-
-        let is_expired = self
-            .handler
-            .is_expired(entry, &self.config, &marker, marker_metadata)?;
-
-        if is_expired {
-            trace!("Entry is expired, discarding.");
-            Self::invalidate_self(entry, path).await?;
-
-            return Ok(None);
-        }
-
-        Ok(Some(marker))
+            path.join(marker)
+        })
     }
 
     #[inline]
@@ -234,28 +220,23 @@ where
         let path = self.get_cache_entry_path(entry).await?;
 
         if let Some(path) = &path {
-            if path.exists() && !self.handler.always_overwrite() {
-                return Ok(Some(path.clone()));
+            let _guard = self.lock(path).lock().await;
+            if !path.exists() {
+                self.write(entry, value, path).await?;
             }
-
-            let marker_path = self.handler.get_marker_path(entry, &self.config).await?;
-            let marker_path = if marker_path.is_empty() {
-                path.to_owned()
-            } else {
-                path.join(marker_path)
-            };
-
-            self.handler
-                .write_cache(entry, value, &self.config, path)
-                .instrument(trace_span!("write_cache"))
-                .await?;
-
-            self.handler
-                .write_marker(entry, value, &self.config, &marker_path)
-                .await?;
         }
-
         Ok(path)
+    }
+
+    async fn write(&self, entry: &Key, value: &ResultEntry, path: &Path) -> Result<()> {
+        self.handler
+            .write_cache(entry, value, &self.config, path)
+            .instrument(trace_span!("write_cache"))
+            .await?;
+        let marker = self.marker_path(entry, path).await?;
+        self.handler
+            .write_marker(entry, value, &self.config, &marker)
+            .await
     }
 
     pub async fn perform_cache_cleanup(&self) -> Result<()> {
@@ -275,10 +256,8 @@ where
             let path = file.path();
 
             if let Some(key) = self.handler.read_key_from_path(&self.config, &path).await? {
-                let _ = self
-                    .get_marker_and_clean_expired_if_needed(&key, &path)
-                    .instrument(Span::none())
-                    .await?;
+                let _guard = self.lock(&path).lock().await;
+                self.marker(&key, &path).instrument(Span::none()).await?;
             }
         }
 
